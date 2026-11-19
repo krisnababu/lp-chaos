@@ -215,6 +215,10 @@ Markers in the `ts--example/`:
     automatically.
   - `odf`: [ODF examples](test--suites/ts--example/test_ODF.py) check Ceph `HEALTH_OK` and the discovered MDS roles, Pods, and Nodes, with read-only queries.
 
+Markers in the `ts--ODF/`:
+  - `odf__mds`: [ODF MDS regression tests](test--suites/ts--ODF/test_Regression.py) stop the kubelet on the standby-replay MDS Node, check the replacement MDS
+    for a File Descriptor leak and `EMFILE`, then check that a CephFS failover completes. A run takes about one hour.
+
 Inspect live-suite selection without executing fixture setup:
 ```bash
 python -m pytest -c pytest.ini test--suites/ --collect-only
@@ -222,6 +226,7 @@ python -m pytest -c pytest.ini test--suites/ -m vm --collect-only
 python -m pytest -c pytest.ini test--suites/ -m vm__br --collect-only
 python -m pytest -c pytest.ini test--suites/ -m krkn --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf --collect-only
+python -m pytest -c pytest.ini test--suites/ -m odf__mds --collect-only
 ```
 
 Only remove `--collect-only` on an authorized, disposable CUT after reviewing the selected tests' creation, disruption, guest-access, and cleanup requirements.
