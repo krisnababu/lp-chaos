@@ -1,4 +1,10 @@
 FROM quay.io/openshift/ci:ocp_4.20_cli
+
+ENV IENG_PYTEST__ROOT=/opt/PyTest
+ENV IENG_PYTEST____FXT__KRKN____KRKN__RUN_DIR__ROOT=/lp-chaos/test-run
+
+COPY --chown=0:0 src/PyTest/ "${IENG_PYTEST__ROOT}/"
+
 RUN <<run-EOF
 set -exo pipefail; shopt -s inherit_errexit
 typeset binDir=/usr/local/bin toolName=
@@ -6,8 +12,13 @@ typeset -a _fURL=()
 
 type -t wget 1>/dev/null && _fURL=(wget -qO) || _fURL=(curl -fsSLo)
 
-# Install `openssh-clients`, `jq`.
-typeset -a pkgs=(openssh-clients jq)
+# Install `openssh-clients`, `jq`, `python3.11`, `python3.11-pip`, `gettext`
+#   (`envsubst`, required by `setup--fxt--Krkn.sh`).
+typeset -a pkgs=(
+    openssh-clients jq
+    python3.11 python3.11-pip
+    gettext
+)
 if command -v dnf &> /dev/null; then
     dnf install --setopt tsflags=nodocs -y "${pkgs[@]}"
     dnf clean all
@@ -49,5 +60,19 @@ toolName=virtctl && {
         sh -s -- --quiet
 }
 
+# `setup.sh` runs the plain `python3` / `pip` commands, which must resolve
+#   to Python 3.11: link them first, then install the framework via
+#   `setup.sh`.
+ln -sf /usr/bin/python3.11 /usr/local/bin/python3
+ln -sf /usr/bin/python3.11 /usr/local/bin/python
+ln -sf /usr/bin/pip3.11 /usr/local/bin/pip3
+ln -sf /usr/bin/pip3.11 /usr/local/bin/pip
+(cd "${IENG_PYTEST__ROOT}" && ./setup.sh)
+chmod -R ug=rwX,o=rX "${IENG_PYTEST__ROOT}"
+mkdir -p "${IENG_PYTEST____FXT__KRKN____KRKN__RUN_DIR__ROOT}"
+chmod -R go=rwX "${IENG_PYTEST____FXT__KRKN____KRKN__RUN_DIR__ROOT}"
+
 true
 run-EOF
+
+WORKDIR ${IENG_PYTEST____FXT__KRKN____KRKN__RUN_DIR__ROOT}
