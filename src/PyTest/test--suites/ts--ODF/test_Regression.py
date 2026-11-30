@@ -53,14 +53,14 @@ def _ObserveReplacementMDS(
         time.sleep(min(pars.pollInt, remTO))
         if (time.monotonic() >= upAt):
             break
-        (pod, nodeName) = standby.Pod(exclNode=stbyNode.name)
+        (pod, nodeName) = standby.FindPod(exclNode=stbyNode.name)
         if not pod:
             continue
         node = Node(nodeName, oc=oc)
-        # `FDstat()` reports a failed host lookup as `None`.
-        fdStat = standby.FDstat(node)
+        # `GetFDstat()` reports a failed host lookup as `None`.
+        fdStat = standby.GetFDstat(node)
         readAt = time.monotonic()
-        count = standby.LogCount(
+        count = standby.CountLogLines(
             pod,
             'too many open files|EMFILE',
             since=f'{math.ceil(readAt - logAt)}s',
@@ -150,11 +150,11 @@ def _FailoverAfterKubelet(
 
     :return:        The Node, MDS role and failover findings.
     '''
-    (ceph, pars) = (fxtODF.storage.ceph, fxtODF.testPars)
+    (ceph, pars) = (fxtODF.storClusters[0], fxtODF.testPars)
     (standby, stbyNode) = (mds.standby, mds.stbyNode)
     findings = []
 
-    # Wait for the kubelet timer and the Node, then for the MDS roles: one
+    # Wait for the kubelet restart and the Node, then for the MDS roles: one
     # active MDS, and the standby-replay MDS back in its role.
     if ((remTO := upAt - time.monotonic()) > 0):
         logs.info('Waiting %d sec. for kubelet.', remTO)
@@ -162,7 +162,7 @@ def _FailoverAfterKubelet(
     active = ''
     if not stbyNode.WaitReady():
         findings.append(
-            f'Node `{stbyNode.name}` is not Ready after the kubelet timer'
+            f'Node `{stbyNode.name}` is not Ready after the kubelet restart'
         )
     else:
         time.sleep(pars.settleSec)
@@ -196,7 +196,7 @@ def _FailoverAfterKubelet(
     # Failover: the standby-replay MDS must take over the active rank.
     if active:
         try:
-            ceph.MDS.Fail(active)
+            ceph.MDS.MarkFail(active)
         except RuntimeError as error:
             findings.append(f'Could not fail MDS `{active}`: {error}')
             return findings
@@ -212,7 +212,7 @@ def _FailoverAfterKubelet(
                 break
             time.sleep(min(pars.pollInt, remTO))
             try:
-                (_, checks) = ceph.Health()
+                (_, checks) = ceph.GetHealth()
                 state = ceph.GetMDSstates(mds.fsName).get(
                     standby.name, '',
                 )
@@ -235,8 +235,8 @@ def _RecoverKubeletStop(
     upAt: float,
 ) -> list[str]:
     '''
-    Recover from the kubelet stop: wait for the kubelet timer and the Node to
-    be `Ready`, delete the Pods of the original standby-replay daemon,
+    Recover from the kubelet stop: wait for the kubelet restart and the Node
+    to be `Ready`, delete the Pods of the original standby-replay daemon,
     whatever its current role, so that Rook recreates them as fresh
     processes, then wait up to `testPars.healthTO` sec. for Ceph `HEALTH_OK`.
 
@@ -246,7 +246,7 @@ def _RecoverKubeletStop(
 
     :return:        The recovery failures.
     '''
-    (ceph, oc) = (fxtODF.storage.ceph, fxtODF.cli.oc)
+    (ceph, oc) = (fxtODF.storClusters[0], fxtODF.cli.oc)
     (standby, stbyNode) = (mds.standby, mds.stbyNode)
     healthTO = fxtODF.testPars.healthTO
     clnFail = []
@@ -282,7 +282,7 @@ def _RecoverKubeletStop(
     deadline = startAt + healthTO
     while True:
         try:
-            (status, _) = ceph.Health()
+            (status, _) = ceph.GetHealth()
         except RuntimeError:
             status = ''
         if ((status == 'HEALTH_OK') and (time.monotonic() <= deadline)):
@@ -334,7 +334,7 @@ class TestMDS():
         Recover from the kubelet stop in any case.
         '''
         (pars, mds) = (
-            fxtODF.testPars, fxtODF.storage.ceph.MDS.Discover(),
+            fxtODF.testPars, fxtODF.storClusters[0].MDS.Discover(),
         )
         (standby, stbyNode) = (mds.standby, mds.stbyNode)
 
@@ -346,8 +346,8 @@ class TestMDS():
         assert stbyNode.WaitReady(timeout='1m'), (
             f'Prerequisites not met: Node `{stbyNode.name}` is not Ready.'
         )
-        states = fxtODF.storage.ceph.GetMDSstates(mds.fsName)
-        (_, nodeName) = standby.Pod()
+        states = fxtODF.storClusters[0].GetMDSstates(mds.fsName)
+        (_, nodeName) = standby.FindPod()
         assert (
             (states.get(standby.name) == 'up:standby-replay') and
             (nodeName == stbyNode.name)
@@ -357,8 +357,9 @@ class TestMDS():
             f'{states}, Node: `{nodeName}`).'
         )
 
-        # Trigger. The kubelet comes back by its timer only (at `upAt`). The
-        # recovery runs from here on, even if the stop fails part way.
+        # Trigger. The kubelet comes back by its transient host unit only
+        # (at `upAt`). The recovery runs from here on, even if the stop
+        # fails part way.
         upAt = time.monotonic() + (pars.downMin * 60)
         try:
             assert stbyNode.TempStopKubelet(pars.downMin), (
