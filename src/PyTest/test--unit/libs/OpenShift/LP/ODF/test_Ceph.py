@@ -135,6 +135,27 @@ def test__GetStorageCluster_RaisesWithoutStorageCluster(
     ): cephCluster.ceph._GetStorageCluster()
 
 
+def test__GetStorageCluster_RaisesWithMultipleStorageClusters(
+    cephCluster: SimpleNamespace,
+) -> None:
+    # More than one `StorageCluster` in the Namespace is ambiguous: the
+    # lookup must reject it instead of silently choosing one.
+    cephCluster.oc.Run.return_value = CommandResult(True, json.dumps({
+        'items': [
+            {'metadata': {'name': 'sc-a', 'uid': 'uid-a'}},
+            {'metadata': {'name': 'sc-b', 'uid': 'uid-b'}},
+        ],
+    }))
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            'Expected one `StorageCluster` in Namespace `odf-ns`, '
+            'got: 2.'
+        ),
+    ): cephCluster.ceph._GetStorageCluster()
+
+
 @pytest.mark.parametrize('enabled', [False, True])
 def test__SetToolsEnabled_PatchesStorageCluster(
     cephCluster: SimpleNamespace,

@@ -27,8 +27,9 @@ class TestODF():
     @pytest.mark.odf
     def test_MDSdiscovery(self, fxtODF: 'FxtObjODF') -> None:
         '''Check the discovered MDS daemon roles, Pods, and Nodes.'''
-        # The discovery result is a snapshot: assert on it directly, not on
-        # a second live query that a failover could change mid-test.
+        # The discovery result is a snapshot: assert on the roles directly.
+        # Before acting on a daemon's Node, revalidate its current Pod
+        # placement with `FindPod()`, as the `Discover()` contract advises.
         mds = fxtODF.storClusters[0].MDS.Discover()
         logs.info(
             'File system `%s`: active MDS `%s`, standby-replay MDS `%s`.',

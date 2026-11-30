@@ -170,10 +170,11 @@ def test_FxtODF_YieldsTheStorageClustersAndKeepsDiscoveryLazy(
         # The `storClusters` hold the fixture's `Ceph` instance, so its
         # health and MDS operations are the cluster's own.
         assert (context.storClusters == [testBoundaries.ceph])
-        # Lazy: the fixture setup queries neither the MDS states nor the ODF
-        # file system.
+        # Lazy: the fixture setup performs no MDS discovery: neither the MDS
+        # states, the ODF file system, nor `MDS.Discover()` is queried.
         testBoundaries.ceph.GetMDSstates.assert_not_called()
         testBoundaries.ceph.GetODFfsName.assert_not_called()
+        testBoundaries.ceph.MDS.Discover.assert_not_called()
     finally:
         generator.close()
 

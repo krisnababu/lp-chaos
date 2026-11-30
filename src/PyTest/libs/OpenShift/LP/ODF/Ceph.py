@@ -51,7 +51,8 @@ class Ceph:
               - toolsOn:    The `.spec.enableCephTools` value.
 
         :raises RuntimeError:
-            The lookup failed or found no `StorageCluster`.
+            The lookup failed, found no `StorageCluster`, or found more
+            than one.
         '''
         result = self.oc.Run(
             'get',
@@ -61,13 +62,19 @@ class Ceph:
         )
         try:
             if not result.success: raise ValueError()
-            stgCluster = json.loads(result.stdout)['items'][0]
+            items = json.loads(result.stdout)['items']
+            stgCluster = items[0]
             name = stgCluster['metadata']['name']
             uid = stgCluster['metadata'].get('uid', '')
         except (IndexError, KeyError, TypeError, ValueError):
             raise RuntimeError(
                 f'No `StorageCluster` found in Namespace `{self.namespace}`.'
             ) from None
+        if (len(items) != 1):
+            raise RuntimeError(
+                f'Expected one `StorageCluster` in Namespace '
+                f'`{self.namespace}`, got: {len(items)}.'
+            )
         toolsOn = stgCluster.get('spec', {}).get('enableCephTools')
         return (name, uid, toolsOn is True)
 
