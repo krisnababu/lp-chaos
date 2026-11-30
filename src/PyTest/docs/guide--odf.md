@@ -11,13 +11,14 @@ from fixtures.ODF import FxtObjODF
 
 
 def test_MDSroles(fxtODF: FxtObjODF) -> None:
-    mds = fxtODF.storage.ceph.MDS.Discover()
+    mds = fxtODF.storClusters[0].MDS.Discover()
     assert (mds.active.name != mds.standby.name)
 ```
 
 The discovery result is a snapshot: assert on it directly, as above — a second live query could observe a post-discovery failover and fail the
-assertion without a discovery problem. The `fxtODF.storage` holds the `ODFstorage` of the CUT: `storage.ceph` is the fixture's `Ceph` instance,
-with `storage.ceph.Health()`, `storage.ceph.MDS.Discover()`, and the other Ceph operations. The `OCcli` stays available as `fxtODF.cli.oc`. This
+assertion without a discovery problem. The `fxtODF.storClusters` holds the back-end storage cluster wrappers of the CUT: `storClusters[0]` is the
+fixture's `Ceph` instance, with `storClusters[0].GetHealth()`, `storClusters[0].MDS.Discover()`, and the other Ceph operations. The `OCcli` stays
+available as `fxtODF.cli.oc`. This
 usage example only reads cluster state; the [ODF examples](../test--suites/ts--example/test_ODF.py) are the non-disruptive live checks. See the
 complete [fixture configuration and parametrization](../fixtures/ODF.py), the [`Ceph`/`MDS`/`MDSDaemon`](../libs/OpenShift/LP/ODF/Ceph.py)
 wrappers, and the [`Node`](../libs/OpenShift/OCP/Infra/Node.py) wrapper for kubelet and host access.
@@ -46,16 +47,18 @@ wrappers, and the [`Node`](../libs/OpenShift/OCP/Infra/Node.py) wrapper for kube
 
 ## Future Expansion Model
 
-The `ODFstorage` is the extension point for storage operations. `ceph` may gain an `mcg` sibling holding the MCG operations, with
-provider-specific backing-store adapters, e.g. `mcgAWSs3`, `mcgAzureBlob` (Azure Blob object storage) and `mcgGCS`. These names are extension
-points only; none is implemented yet, and the current Ceph toolbox prerequisite stays explicit.
+The `storClusters` list is the extension point for back-end storage clusters: ODF may be connected to multiple, and the `Union[Ceph]` hints
+future back-end kinds besides Ceph — the documented Ceph alternative is IBM FlashSystem. MCG is not a back-end cluster; it stays a separate future
+placeholder field (`mcg`). These names are extension points only; none is implemented yet, and the current Ceph toolbox prerequisite stays
+explicit.
 
 
 ## Node Access and Kubelet Stop
 
 `Node.RunOnHost()` runs host commands through the Node's `machine-config-daemon` Pod; no SSH access is needed. `Node.TempStopKubelet(downMin)` requires a
-`Ready` Node, arms a host `systemd` timer, then stops the kubelet. The timer is the only way the kubelet comes back, after `downMin` minutes, because the
-Node is unreachable through `oc` meanwhile. The `oc debug` Pod used for the stop is removed by Kubernetes after the Node is `Ready` again.
+`Ready` Node and creates one transient host `systemd` unit that stops the kubelet and starts it again after `downMin` minutes, measured from the stop. The
+unit is the only way the kubelet comes back, because the Node is unreachable through `oc` meanwhile. The `oc debug` Pod used to create the unit is removed
+by Kubernetes after the Node is `Ready` again.
 
 
 ## Cleanup

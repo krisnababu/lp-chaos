@@ -96,7 +96,7 @@ def test_Init_BindsTheMDSlayer(cephCluster: SimpleNamespace) -> None:
     ({'enableCephTools': 'true'}, False),
     ({'enableCephTools': True}, True),
 ])
-def test__StorageCluster_ReturnsNameAndToolsState(
+def test__GetStorageCluster_ReturnsNameAndToolsState(
     cephCluster: SimpleNamespace,
     spec: dict | None,
     expected: bool,
@@ -104,7 +104,7 @@ def test__StorageCluster_ReturnsNameAndToolsState(
     cephCluster.oc.Run.return_value = StgClusterResult(spec)
 
     assert (
-        cephCluster.ceph._StorageCluster() ==
+        cephCluster.ceph._GetStorageCluster() ==
         ('ocs-storagecluster', 'sc-uid-1', expected)
     )
     cephCluster.oc.Run.assert_called_once_with(
@@ -123,7 +123,7 @@ def test__StorageCluster_ReturnsNameAndToolsState(
     CommandResult(True, json.dumps({'items': [{}]})),
     CommandResult(True, json.dumps({'items': None})),
 ])
-def test__StorageCluster_RaisesWithoutStorageCluster(
+def test__GetStorageCluster_RaisesWithoutStorageCluster(
     cephCluster: SimpleNamespace,
     result: CmdRes,
 ) -> None:
@@ -132,7 +132,7 @@ def test__StorageCluster_RaisesWithoutStorageCluster(
     with pytest.raises(
         RuntimeError,
         match='No `StorageCluster` found in Namespace `odf-ns`.',
-    ): cephCluster.ceph._StorageCluster()
+    ): cephCluster.ceph._GetStorageCluster()
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -181,8 +181,8 @@ def test_EnableTools_PatchesThenWaitsWhenDisabled(
     caplog: pytest.LogCaptureFixture,
     timeout: str | None,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
@@ -228,8 +228,8 @@ def test_EnableTools_OnlyWaitsWhenEnabled(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', True,
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
@@ -244,8 +244,8 @@ def test_EnableTools_RaisesWhenPatchFails(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
     cephCluster.oc.Run.return_value = CommandResult(False)
@@ -270,9 +270,9 @@ def test_EnableTools_RaisesWithoutDisablingPreEnabledToolbox(
     waitResults: list[bool],
     failedCond: str,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._StorageCluster.return_value = (
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', True,
     )
     cephCluster.oc.Run.side_effect = [
@@ -299,9 +299,9 @@ def test_EnableTools_DisablesOwnToolboxBeforeRaising(
     waitResults: list[bool],
     disableFails: bool,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._StorageCluster.return_value = (
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
     disableError = RuntimeError('patch failed')
@@ -332,9 +332,9 @@ def test_EnableTools_RollsBackOwnToolboxWhenAWaitRaises(
 ) -> None:
     # A raise from a wait (e.g. Ctrl-C during a long wait) must still roll
     # back a toolbox this call enabled: the caller never gets an owner.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._StorageCluster.return_value = (
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', toolsOn,
     )
     cephCluster.oc.Run.side_effect = (
@@ -358,9 +358,9 @@ def test_EnableTools_RollsBackWhenTheEnablePatchIsInterrupted(
 ) -> None:
     # The patch may have been committed by the API server before the
     # interrupt: its result is unknown, so the rollback must run.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._StorageCluster.return_value = (
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
     cephCluster.oc.Run.side_effect = [error]
@@ -379,8 +379,8 @@ def test_DisableTools_SkipsWhenAlreadyDisabled(
 ) -> None:
     # E.g. a rollback after an enable patch that failed or never landed:
     # there is nothing to undo, so no patch is sent.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
 
@@ -393,10 +393,10 @@ def test_DisableTools_SkipsWhenNotEnabledByCaller(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
 
     assert (cephCluster.ceph.DisableTools(None) is None)
-    MUT.Ceph._StorageCluster.assert_not_called()
+    MUT.Ceph._GetStorageCluster.assert_not_called()
     cephCluster.oc.Run.assert_not_called()
 
 
@@ -413,8 +413,8 @@ def test_DisableTools_SkipsWhenStorageClusterWasReplaced(
 ) -> None:
     # The cleanup must not disable the toolbox of a `StorageCluster`
     # created after the enable, even when it reuses the name.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (name, uid, True)
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (name, uid, True)
     cephCluster.oc.Run.return_value = CommandResult(True)
     caplog.set_level('INFO')
 
@@ -432,8 +432,8 @@ def test_DisableTools_PatchesWhenEnabledByCaller(
     cephCluster: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', True,
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
@@ -460,8 +460,8 @@ def test_DisableTools_RaisesWhenPatchFails(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', True,
     )
     cephCluster.oc.Run.return_value = CommandResult(False)
@@ -499,7 +499,7 @@ def test_DisableTools_RaisesWhenPatchFails(
     ),
 ])
 @pytest.mark.parametrize('cmdTO', [None, 30])
-def test__ToolsPod_ReturnsFirstReadyPodOnAReadyNode(
+def test__FindToolsPod_ReturnsFirstReadyPodOnAReadyNode(
     cephCluster: SimpleNamespace,
     pods: list[dict],
     nodes: list[dict],
@@ -511,8 +511,8 @@ def test__ToolsPod_ReturnsFirstReadyPodOnAReadyNode(
         CommandResult(True, json.dumps({'items': nodes})),
     ]
     result = (
-        cephCluster.ceph._ToolsPod() if (cmdTO is None)
-        else cephCluster.ceph._ToolsPod(cmdTO=cmdTO)
+        cephCluster.ceph._FindToolsPod() if (cmdTO is None)
+        else cephCluster.ceph._FindToolsPod(cmdTO=cmdTO)
     )
 
     assert (result == expected)
@@ -542,7 +542,7 @@ def test__ToolsPod_ReturnsFirstReadyPodOnAReadyNode(
     ([PodItem('tools-1')], [{}]),
     ([PodItem('tools-1')], [{'metadata': {}}]),
 ])
-def test__ToolsPod_ReturnsEmptyWithoutPodOnAReadyNode(
+def test__FindToolsPod_ReturnsEmptyWithoutPodOnAReadyNode(
     cephCluster: SimpleNamespace,
     pods: list[dict],
     nodes: list[dict],
@@ -554,7 +554,7 @@ def test__ToolsPod_ReturnsEmptyWithoutPodOnAReadyNode(
         CommandResult(True, json.dumps({'items': nodes})),
     ]
 
-    assert (cephCluster.ceph._ToolsPod() == '')
+    assert (cephCluster.ceph._FindToolsPod() == '')
     assert (len(cephCluster.oc.Run.call_args_list) == 2)
 
 
@@ -563,7 +563,7 @@ def test__ToolsPod_ReturnsEmptyWithoutPodOnAReadyNode(
     [PodItem('tools-1', ready='False')],
     [PodItem('tools-1', deleting=True)],
 ])
-def test__ToolsPod_SkipsNodeLookupWithoutReadyPod(
+def test__FindToolsPod_SkipsNodeLookupWithoutReadyPod(
     cephCluster: SimpleNamespace,
     pods: list[dict],
 ) -> None:
@@ -571,7 +571,7 @@ def test__ToolsPod_SkipsNodeLookupWithoutReadyPod(
         True, json.dumps({'items': pods}),
     )
 
-    assert (cephCluster.ceph._ToolsPod() == '')
+    assert (cephCluster.ceph._FindToolsPod() == '')
     cephCluster.oc.Run.assert_called_once_with(
         'get',
         'Pod',
@@ -588,13 +588,13 @@ def test__ToolsPod_SkipsNodeLookupWithoutReadyPod(
     CommandResult(True, json.dumps({})),
     CommandResult(True, json.dumps([])),
 ])
-def test__ToolsPod_ReturnsEmptyOnPodLookupFailure(
+def test__FindToolsPod_ReturnsEmptyOnPodLookupFailure(
     cephCluster: SimpleNamespace,
     result: CmdRes,
 ) -> None:
     cephCluster.oc.Run.return_value = result
 
-    assert (cephCluster.ceph._ToolsPod() == '')
+    assert (cephCluster.ceph._FindToolsPod() == '')
 
 
 @pytest.mark.parametrize('nodesResult', [
@@ -602,7 +602,7 @@ def test__ToolsPod_ReturnsEmptyOnPodLookupFailure(
     CommandResult(True, 'not JSON'),
     CommandResult(True, json.dumps({})),
 ])
-def test__ToolsPod_ReturnsEmptyOnNodeLookupFailure(
+def test__FindToolsPod_ReturnsEmptyOnNodeLookupFailure(
     cephCluster: SimpleNamespace,
     nodesResult: CmdRes,
 ) -> None:
@@ -611,7 +611,7 @@ def test__ToolsPod_ReturnsEmptyOnNodeLookupFailure(
         nodesResult,
     ]
 
-    assert (cephCluster.ceph._ToolsPod() == '')
+    assert (cephCluster.ceph._FindToolsPod() == '')
     assert (len(cephCluster.oc.Run.call_args_list) == 2)
 
 
@@ -630,8 +630,8 @@ def test_Run_ExecsCephInToolsPodWithJSONOutput(
     expected: object,
     cmdTO: int | None,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_ToolsPod')
-    MUT.Ceph._ToolsPod.return_value = 'tools-1'
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_FindToolsPod')
+    MUT.Ceph._FindToolsPod.return_value = 'tools-1'
     cephCluster.oc.Run.return_value = CommandResult(True, stdout)
     result = (
         cephCluster.ceph.Run('fs', 'dump') if (cmdTO is None)
@@ -639,7 +639,7 @@ def test_Run_ExecsCephInToolsPodWithJSONOutput(
     )
 
     assert (result == expected)
-    MUT.Ceph._ToolsPod.assert_called_once_with(
+    MUT.Ceph._FindToolsPod.assert_called_once_with(
         cephCluster.ceph, 60 if (cmdTO is None) else cmdTO,
     )
     cephCluster.oc.Run.assert_called_once_with(
@@ -657,12 +657,12 @@ def test_Run_RejectsInvalidTimeout(
     cephCluster: SimpleNamespace,
     cmdTO: object,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_ToolsPod')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_FindToolsPod')
 
     with pytest.raises(
         ValueError, match='The `cmdTO` must be a positive integer.',
     ): cephCluster.ceph.Run('health', cmdTO=cmdTO)
-    MUT.Ceph._ToolsPod.assert_not_called()
+    MUT.Ceph._FindToolsPod.assert_not_called()
     cephCluster.oc.Run.assert_not_called()
 
 
@@ -670,8 +670,8 @@ def test_Run_RaisesWithoutReadyToolsPod(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_ToolsPod')
-    MUT.Ceph._ToolsPod.return_value = ''
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_FindToolsPod')
+    MUT.Ceph._FindToolsPod.return_value = ''
 
     with pytest.raises(
         RuntimeError, match='No Ready Ceph toolbox Pod found.',
@@ -692,8 +692,8 @@ def test_Run_RaisesOnFailureOrInvalidJSON(
     result: CmdRes,
     message: str,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_ToolsPod')
-    MUT.Ceph._ToolsPod.return_value = 'tools-1'
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_FindToolsPod')
+    MUT.Ceph._FindToolsPod.return_value = 'tools-1'
     cephCluster.oc.Run.return_value = result
 
     with pytest.raises(RuntimeError, match=message):
@@ -732,7 +732,7 @@ def test_Run_RaisesOnFailureOrInvalidJSON(
         ('HEALTH_WARN', {'FS_DEGRADED', 'MDS_SLOW_METADATA_IO'}),
     ),
 ])
-def test_Health_ReturnsStatusAndUnmutedChecks(
+def test_GetHealth_ReturnsStatusAndUnmutedChecks(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     health: dict,
@@ -741,7 +741,7 @@ def test_Health_ReturnsStatusAndUnmutedChecks(
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'Run')
     MUT.Ceph.Run.return_value = health
 
-    assert (cephCluster.ceph.Health() == expected)
+    assert (cephCluster.ceph.GetHealth() == expected)
     MUT.Ceph.Run.assert_called_once_with(cephCluster.ceph, 'health')
 
 
@@ -751,7 +751,7 @@ def test_Health_ReturnsStatusAndUnmutedChecks(
     {'status': 'HEALTH_WARN', 'checks': {'FS_DEGRADED': None}},
     {'status': 'HEALTH_WARN', 'checks': ['FS_DEGRADED']},
 ])
-def test_Health_RaisesWithoutValidStatusOrChecks(
+def test_GetHealth_RaisesWithoutValidStatusOrChecks(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     health: object,
@@ -761,7 +761,7 @@ def test_Health_RaisesWithoutValidStatusOrChecks(
 
     with pytest.raises(
         RuntimeError, match='Ceph health has no valid status or checks.',
-    ): cephCluster.ceph.Health()
+    ): cephCluster.ceph.GetHealth()
 
 
 FS_DUMP = {'filesystems': [
@@ -790,8 +790,8 @@ def test_GetODFfsName_ReturnsCephFilesystemOwnedByStorageCluster(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
     cephCluster.oc.Run.return_value = CommandResult(True, json.dumps({
@@ -846,8 +846,8 @@ def test_GetODFfsName_RaisesWithoutExactlyOneOwnedCephFilesystem(
     result: CmdRes,
     owned: list[str] | None,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_StorageCluster')
-    MUT.Ceph._StorageCluster.return_value = (
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
+    MUT.Ceph._GetStorageCluster.return_value = (
         'ocs-storagecluster', 'sc-uid-1', False,
     )
     cephCluster.oc.Run.return_value = result
@@ -860,14 +860,14 @@ def test_GetODFfsName_RaisesWithoutExactlyOneOwnedCephFilesystem(
     ))
 
 
-def test__FSmaps_MapsFileSystemNamesToMDSmaps(
+def test__GetFSmaps_MapsFileSystemNamesToMDSmaps(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'Run')
     MUT.Ceph.Run.return_value = FS_DUMP
 
-    assert (sorted(cephCluster.ceph._FSmaps()) == ['fs0', 'fs1', 'fs2'])
+    assert (sorted(cephCluster.ceph._GetFSmaps()) == ['fs0', 'fs1', 'fs2'])
     MUT.Ceph.Run.assert_called_once_with(cephCluster.ceph, 'fs', 'dump')
 
 
@@ -910,10 +910,31 @@ def test_GetMDSmap_MapsDaemonNamesToStatesAndInstanceGIDs(
     MUT.Ceph.Run.assert_called_once_with(cephCluster.ceph, 'fs', 'dump')
 
 
-def test_GetMDSmap_UsesTheMapKeyWithoutGidField(
+@pytest.mark.parametrize('key', ['1101', 'gid_1101'])
+def test_GetMDSmap_UsesGIDShapedMapKeyWithoutGidField(
+    monkeypatch: pytest.MonkeyPatch,
+    cephCluster: SimpleNamespace,
+    key: str,
+) -> None:
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'Run')
+    MUT.Ceph.Run.return_value = {'filesystems': [
+        {'mdsmap': {'fs_name': 'fs1', 'info': {
+            key: {'name': 'fs1-a', 'state': 'up:active'},
+        }}},
+    ]}
+
+    assert (cephCluster.ceph.GetMDSmap('fs1') == {
+        'fs1-a': ('up:active', '1101'),
+    })
+
+
+def test_GetMDSmap_RejectsMapKeyThatIsNotGIDShaped(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
+    # A rank is not an instance identity: a replacement daemon can occupy
+    # the same rank, so it cannot prove the daemon instance stayed the
+    # same.
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'Run')
     MUT.Ceph.Run.return_value = {'filesystems': [
         {'mdsmap': {'fs_name': 'fs1', 'info': {
@@ -921,9 +942,9 @@ def test_GetMDSmap_UsesTheMapKeyWithoutGidField(
         }}},
     ]}
 
-    assert (cephCluster.ceph.GetMDSmap('fs1') == {
-        'fs1-a': ('up:active', 'rank-0'),
-    })
+    with pytest.raises(
+        RuntimeError, match='Ceph file system dump has no MDS map.',
+    ): cephCluster.ceph.GetMDSmap('fs1')
 
 
 def test_GetMDSstates_RaisesForUnknownFileSystem(
@@ -947,7 +968,7 @@ def test_GetMDSstates_RaisesForUnknownFileSystem(
     {'filesystems': [{'mdsmap': {'fs_name': 'fs1'}}]},
     {'filesystems': [{'mdsmap': {'fs_name': 'fs1', 'info': []}}]},
 ])
-def test__FSmaps_RaisesWithoutMDSmap(
+def test__GetFSmaps_RaisesWithoutMDSmap(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     fsDump: object,
@@ -957,7 +978,7 @@ def test__FSmaps_RaisesWithoutMDSmap(
 
     with pytest.raises(
         RuntimeError, match='Ceph file system dump has no MDS map.',
-    ): cephCluster.ceph._FSmaps()
+    ): cephCluster.ceph._GetFSmaps()
 
 
 @pytest.mark.parametrize('info', [
@@ -1018,7 +1039,8 @@ def MDSdaemons(
 ) -> None:
     def Make(name: str, ceph: object) -> SimpleNamespace:
         return SimpleNamespace(
-            name=name, ceph=ceph, Pod=mock.Mock(return_value=pods[name]),
+            name=name, ceph=ceph,
+            FindPod=mock.Mock(return_value=pods[name]),
         )
     mdsLayer.daemonFactory.side_effect = Make
 
@@ -1133,7 +1155,8 @@ def test_Discover_RaisesWhenDaemonPodChangesDuringDiscovery(
             'fs-b': [('mds-b-pod', 'worker-b'), ('mds-b-pod', 'worker-b')],
         }[name]
         return SimpleNamespace(
-            name=name, ceph=ceph, Pod=mock.Mock(side_effect=podLookups),
+            name=name, ceph=ceph,
+            FindPod=mock.Mock(side_effect=podLookups),
         )
     mdsLayer.daemonFactory.side_effect = Make
     mdsLayer.nodeFactory.side_effect = lambda name, oc: mock.Mock()
@@ -1239,11 +1262,11 @@ def test_Discover_RaisesWithoutRunningPod(
     assert (mdsLayer.nodeFactory.call_count == nodeCalls)
 
 
-def test_Fail_RunsCephMDSfail(caplog: pytest.LogCaptureFixture) -> None:
+def test_MarkFail_RunsCephMDSfail(caplog: pytest.LogCaptureFixture) -> None:
     ceph = mock.Mock()
     caplog.set_level('INFO')
 
-    assert (MUT.MDS(ceph).Fail('fs1-a') is None)
+    assert (MUT.MDS(ceph).MarkFail('fs1-a') is None)
     ceph.Run.assert_called_once_with('mds', 'fail', 'fs1-a')
     assert ('Sent MDS fail for daemon `fs1-a`.' in caplog.text)
 
@@ -1307,7 +1330,7 @@ def test_Init_StoresNameAndCluster(mdsDaemon: SimpleNamespace) -> None:
     ),
     ([{'metadata': {'name': 'mds-b-1'}}], None, ('', '')),
 ])
-def test_Pod_ReturnsFirstRunningPodOutsideExcludedNode(
+def test_FindPod_ReturnsFirstRunningPodOutsideExcludedNode(
     mdsDaemon: SimpleNamespace,
     pods: list[dict],
     exclNode: str | None,
@@ -1317,8 +1340,8 @@ def test_Pod_ReturnsFirstRunningPodOutsideExcludedNode(
         True, json.dumps({'items': pods}),
     )
     result = (
-        mdsDaemon.daemon.Pod() if (exclNode is None)
-        else mdsDaemon.daemon.Pod(exclNode=exclNode)
+        mdsDaemon.daemon.FindPod() if (exclNode is None)
+        else mdsDaemon.daemon.FindPod(exclNode=exclNode)
     )
 
     assert (result == expected)
@@ -1337,25 +1360,25 @@ def test_Pod_ReturnsFirstRunningPodOutsideExcludedNode(
     CommandResult(True, json.dumps({})),
     CommandResult(True, json.dumps([])),
 ])
-def test_Pod_ReturnsEmptyOnLookupFailure(
+def test_FindPod_ReturnsEmptyOnLookupFailure(
     mdsDaemon: SimpleNamespace,
     result: CmdRes,
 ) -> None:
     mdsDaemon.oc.Run.return_value = result
 
-    assert (mdsDaemon.daemon.Pod() == ('', ''))
+    assert (mdsDaemon.daemon.FindPod() == ('', ''))
 
 
 @pytest.mark.parametrize('cmdTO', [None, 30])
-def test_FDstat_ProbesMatchingProcessOnHost(
+def test_GetFDstat_ProbesMatchingProcessOnHost(
     mdsDaemon: SimpleNamespace,
     cmdTO: int | None,
 ) -> None:
     node = mock.create_autospec(Node, instance=True)
     node.RunOnHost.return_value = CommandResult(True, '57416 1024 1024\n')
     result = (
-        mdsDaemon.daemon.FDstat(node) if (cmdTO is None)
-        else mdsDaemon.daemon.FDstat(node, cmdTO=cmdTO)
+        mdsDaemon.daemon.GetFDstat(node) if (cmdTO is None)
+        else mdsDaemon.daemon.GetFDstat(node, cmdTO=cmdTO)
     )
 
     assert (result == (57416, 1024, 1024))
@@ -1394,7 +1417,7 @@ done
     ))
 
 
-def test_FDstat_ReturnsNoneWhenHostLookupFails(
+def test_GetFDstat_ReturnsNoneWhenHostLookupFails(
     mdsDaemon: SimpleNamespace,
 ) -> None:
     # No `machine-config-daemon` Pod on the Node, e.g. while the MCO
@@ -1404,13 +1427,13 @@ def test_FDstat_ReturnsNoneWhenHostLookupFails(
         'No `machine-config-daemon` Pod found on Node `worker-a`.'
     )
 
-    assert (mdsDaemon.daemon.FDstat(node) is None)
+    assert (mdsDaemon.daemon.GetFDstat(node) is None)
 
 
-def test_FDstat_QuotesDaemonName(mdsDaemon: SimpleNamespace) -> None:
+def test_GetFDstat_QuotesDaemonName(mdsDaemon: SimpleNamespace) -> None:
     node = mock.create_autospec(Node, instance=True)
     node.RunOnHost.return_value = CommandResult(False)
-    MUT.MDSDaemon("fs'1 b", mdsDaemon.ceph).FDstat(node)
+    MUT.MDSDaemon("fs'1 b", mdsDaemon.ceph).GetFDstat(node)
 
     assert (
         """grep -Fqx -e '--id=fs'"'"'1 b' -e 'fs'"'"'1 b'""" in
@@ -1428,14 +1451,14 @@ def test_FDstat_QuotesDaemonName(mdsDaemon: SimpleNamespace) -> None:
     CommandResult(True, '7 35 1024 9\n'),
     CommandResult(True, '7 x 1024\n'),
 ])
-def test_FDstat_ReturnsNoneWithoutSingleValidProcess(
+def test_GetFDstat_ReturnsNoneWithoutSingleValidProcess(
     mdsDaemon: SimpleNamespace,
     result: CmdRes,
 ) -> None:
     node = mock.create_autospec(Node, instance=True)
     node.RunOnHost.return_value = result
 
-    assert (mdsDaemon.daemon.FDstat(node) is None)
+    assert (mdsDaemon.daemon.GetFDstat(node) is None)
 
 
 @pytest.mark.parametrize(('stdout', 'expected'), [
@@ -1450,7 +1473,7 @@ def test_FDstat_ReturnsNoneWithoutSingleValidProcess(
     ('EMFILE: (24) Too many open files\n', 1),
 ])
 @pytest.mark.parametrize('since', [None, '30s'])
-def test_LogCount_CountsMatchingLinesCaseInsensitive(
+def test_CountLogLines_CountsMatchingLinesCaseInsensitive(
     mdsDaemon: SimpleNamespace,
     stdout: str | None,
     expected: int,
@@ -1459,8 +1482,8 @@ def test_LogCount_CountsMatchingLinesCaseInsensitive(
     mdsDaemon.oc.Run.return_value = CommandResult(True, stdout)
     pattern = 'too many open files|EMFILE'
     result = (
-        mdsDaemon.daemon.LogCount('mds-b-1', pattern) if (since is None)
-        else mdsDaemon.daemon.LogCount('mds-b-1', pattern, since=since)
+        mdsDaemon.daemon.CountLogLines('mds-b-1', pattern) if (since is None)
+        else mdsDaemon.daemon.CountLogLines('mds-b-1', pattern, since=since)
     )
 
     assert (result == expected)
@@ -1474,12 +1497,12 @@ def test_LogCount_CountsMatchingLinesCaseInsensitive(
     )
 
 
-def test_LogCount_ReturnsMinusOneOnLookupFailure(
+def test_CountLogLines_ReturnsMinusOneOnLookupFailure(
     mdsDaemon: SimpleNamespace,
 ) -> None:
     mdsDaemon.oc.Run.return_value = CommandResult(False, 'EMFILE\n')
 
-    assert (mdsDaemon.daemon.LogCount('mds-b-1', 'EMFILE') == -1)
+    assert (mdsDaemon.daemon.CountLogLines('mds-b-1', 'EMFILE') == -1)
 
 
 @pytest.mark.parametrize(('stdout', 'expected'), [
@@ -1492,11 +1515,11 @@ def test_LogCount_ReturnsMinusOneOnLookupFailure(
     # One LF-terminated record with a U+2028 inside is still one record.
     ('EMFILE EMFILE\n', 1),
 ])
-def test_LogCount_CountsOnlyRealLines(
+def test_CountLogLines_CountsOnlyRealLines(
     mdsDaemon: SimpleNamespace,
     stdout: str,
     expected: int,
 ) -> None:
     mdsDaemon.oc.Run.return_value = CommandResult(True, stdout)
 
-    assert (mdsDaemon.daemon.LogCount('mds-b-1', '.*') == expected)
+    assert (mdsDaemon.daemon.CountLogLines('mds-b-1', '.*') == expected)

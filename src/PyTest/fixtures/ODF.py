@@ -9,7 +9,7 @@ import dataclasses
 import logging
 import os
 import sys
-from typing import Any
+from typing import Any, Union
 
 import pytest
 
@@ -41,18 +41,6 @@ _DEF__FXT_CFG = NamedDict(
 
 
 @dataclasses.dataclass(frozen=True)
-class ODFstorage:
-    '''
-    The storage cluster of the CUT.
-
-    Can be sub-classed to add fields. Sub-classes must also be decorated with
-    `@dataclass(frozen=True)`.
-    '''
-    ceph: Ceph
-    # mcg: MCG       # Future expansion.
-
-
-@dataclasses.dataclass(frozen=True)
 class FxtObjODF:
     '''
     Fixture Object.
@@ -64,7 +52,8 @@ class FxtObjODF:
     ns: str
     fxtInf: NamedDict
     testPars: NamedDict
-    storage: ODFstorage
+    storClusters: list[Union[Ceph]]
+    # mcg: MCG       # Future placeholder for MCG.
 
 
 @pytest.fixture(name='fxtODF', scope='function')
@@ -112,7 +101,7 @@ def FxtODF(
     Setup enables the Ceph toolbox, if not already enabled, then checks the
     Ceph health. A setup failure is reported as a test error.
     Setup does not query the CephFS MDS topology; MDS discovery is lazy, via
-    the yielded `storage.ceph.MDS.Discover()`.
+    the yielded `storClusters[0].MDS.Discover()`.
     Teardown disables the Ceph toolbox only if setup enabled it, and only on
     the same `StorageCluster`: a recreated `StorageCluster` of the same name
     is not touched. The fixture does not restore any other cluster state
@@ -129,13 +118,14 @@ def FxtODF(
           - fxtInf:     The resolved fixture settings `NamedDict` (see Fixture
                         Configuration for details).
           - testPars:   A `NamedDict` of test-specific parameters.
-          - storage:
-            An `ODFstorage` with:
-              - ceph:
-                The `Ceph` cluster wrapper of the CUT, bound to this
-                fixture's `cli.oc`: the Ceph health (`ceph.Health()`), the
-                CephFS MDS layer (`ceph.MDS`, e.g. `ceph.MDS.Discover()` and
-                `ceph.MDS.Fail()`), and the other Ceph operations.
+          - storClusters:
+            The back-end storage cluster wrappers of the CUT, bound to this
+            fixture's `cli.oc`: currently the single `Ceph` cluster wrapper
+            (ODF may be connected to multiple back-end storage clusters;
+            the `Union` hints future back-end kinds besides Ceph), with
+            the Ceph health (`ceph.GetHealth()`), the CephFS MDS layer
+            (`ceph.MDS`, e.g. `ceph.MDS.Discover()` and
+            `ceph.MDS.MarkFail()`), and the other Ceph operations.
 
     :raises RuntimeError:
         The Ceph toolbox is not available, or Ceph is not `HEALTH_OK` while
@@ -152,7 +142,7 @@ def FxtODF(
     try:
         toolsOwner = ceph.EnableTools(timeout=cephCfg.timeout.toolsReady)
         if cephCfg.chkHealth:
-            (status, checks) = ceph.Health()
+            (status, checks) = ceph.GetHealth()
             if (status != 'HEALTH_OK'):
                 raise RuntimeError(
                     f'Ceph is not `HEALTH_OK`: `{status}` {sorted(checks)}.'
@@ -162,7 +152,7 @@ def FxtODF(
             ns=fxtCfg.ns,
             fxtInf=fxtCfg.fxtInf,
             testPars=fxtCfg.testPars,
-            storage=ODFstorage(ceph=ceph),
+            storClusters=[ceph],
         )
     finally:
         primExc = sys.exc_info()[1]

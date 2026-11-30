@@ -20,7 +20,7 @@ class TestODF():
     @pytest.mark.odf
     def test_CephHealth(self, fxtODF: 'FxtObjODF') -> None:
         '''Check Ceph `HEALTH_OK` via the fixture-enabled Ceph toolbox.'''
-        (status, checks) = fxtODF.storage.ceph.Health()
+        (status, checks) = fxtODF.storClusters[0].GetHealth()
         logs.info('Ceph health: `%s` %s.', status, sorted(checks))
         assert (status == 'HEALTH_OK'), f'`{status}` {sorted(checks)}'
 
@@ -29,7 +29,7 @@ class TestODF():
         '''Check the discovered MDS daemon roles, Pods, and Nodes.'''
         # The discovery result is a snapshot: assert on it directly, not on
         # a second live query that a failover could change mid-test.
-        mds = fxtODF.storage.ceph.MDS.Discover()
+        mds = fxtODF.storClusters[0].MDS.Discover()
         logs.info(
             'File system `%s`: active MDS `%s`, standby-replay MDS `%s`.',
             mds.fsName, mds.active.name, mds.standby.name,
@@ -39,7 +39,7 @@ class TestODF():
             ('active', mds.active, mds.activeNode),
             ('standby-replay', mds.standby, mds.stbyNode),
         ):
-            (pod, nodeName) = daemon.Pod()
+            (pod, nodeName) = daemon.FindPod()
             logs.info(
                 'The %s MDS `%s`: Pod `%s` on Node `%s`.',
                 role, daemon.name, pod, nodeName,

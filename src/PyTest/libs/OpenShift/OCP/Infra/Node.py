@@ -1,4 +1,5 @@
 '''OpenShift Node wrapper with host access and kubelet control.'''
+import json
 import logging
 from typing import Optional
 
@@ -33,16 +34,11 @@ class Node:
         Run a shell command on the Node host via its `machine-config-daemon`
         Pod: `oc exec <pod> -c machine-config-daemon -- chroot /rootfs sh -c`.
 
-        The Node's kubelet must be running. The `machine-config-daemon` Pod is
-        used on purpose: it is a privileged DaemonSet Pod with the host root
-        at `/rootfs`, present exactly once on every Node, so no extra Pod is
-        spawned per command. This suits short, repeated host commands, e.g.
-        FD sampling. The command runs exactly once, without an executor
-        retry, so it may be non-idempotent. It is still an operator's
-        internal Pod: it can be briefly replaced while the MCO rolls out a
-        new machine config, and it is unreachable once the Node's kubelet is
-        down. A command that stops the kubelet must run via `oc debug`
-        instead (see `TempStopKubelet()`).
+        The Node's kubelet must be running. The command runs exactly once,
+        without an executor retry, so it may be non-idempotent. The
+        `machine-config-daemon` Pod can be briefly replaced while the MCO
+        rolls out a new machine config. A command that stops the kubelet
+        must run via `oc debug` instead (see `TempStopKubelet()`).
 
         :param cmd:     Shell command to run on the host.
         :param cmdTO:   Timeout (in sec.) for the command (default: `60`).
@@ -82,25 +78,15 @@ class Node:
 
     def TempStopKubelet(self, downMin: int, timeout: str = '10m') -> bool:
         '''
-        Stop the Node's kubelet, and arm a host `systemd` timer that starts it
-        again after `downMin` minutes.
+        Stop the Node's kubelet, and start it again after `downMin` minutes.
 
-        The timer is armed before the kubelet stops, so it fires even though
-        the Node is unreachable through `oc` meanwhile. The Node must be
-        `Ready` first, so that becoming `NotReady` after a started stop
-        command is strong evidence of this stop. The stop command runs
-        through `oc debug`, not `Node.RunOnHost()`: the ephemeral debug Pod
-        is independent of the Node's `machine-config-daemon` Pod. Its
-        output proves the command reached the host even though the
-        connection breaks when the kubelet stops: `oc` prints `Starting
-        pod/` once the debug Pod is created, and `systemd-run` prints
-        `Running timer as unit:` once the host timer is armed (`Running as
-        unit:` on systemd before v239). The banner is printed before the
-        debug container starts, so both markers are required, and without
-        them a `NotReady` Node is not attributed to this stop: the result is
-        only confirmed when the command's output proves the timer was
-        armed, because a stop without its timer would never restart the
-        kubelet.
+        Both run in one transient host `systemd` unit: the unit stops the
+        kubelet, sleeps, then starts it again, so the restart stays pending
+        and is measured from the stop. The unit is created through `oc
+        debug`, not `Node.RunOnHost()`, which needs the Node's kubelet
+        running, and it runs on the host: the restart happens even though
+        the Node is unreachable through `oc` meanwhile. The stop is
+        confirmed from the command's exit and output only.
 
         :param downMin:
             Minutes the kubelet stays stopped.
@@ -109,13 +95,9 @@ class Node:
             (default: `10m`).
 
         :return:
-            `True` if the Node was `Ready`, the stop command provably ran,
-            and the Node becomes `NotReady` within the given time; a
-            `NotReady` period that already ended before the wait could
-            observe it is still detected through a changed `Ready`
-            condition transition time. `False` whenever that proof or the
-            `NotReady` period is missing: an unconfirmed stop is never
-            reported as a confirmed one.
+            `True` if the stop and a subsequent loss of node readiness were
+            confirmed. `False` if the node wasn't initially `Ready` or the stop
+            couldn't be confirmed.
 
         :raises ValueError: The `downMin` is invalid.
         '''
@@ -124,74 +106,72 @@ class Node:
             isinstance(downMin, bool) or
             (downMin <= 0)
         ): raise ValueError('The `downMin` must be a positive integer.')
+        # One read for the readiness and its transition time together: with
+        # two separate reads, the Node could turn `NotReady` in between, so
+        # the first read reports `Ready` while the second records the new
+        # transition, and a later recheck would attribute that unrelated
+        # transition to this stop.
         ready = self.oc.Run(
             'get',
             f'Node/{self.name}',
-            o='jsonpath={.status.conditions[?(@.type=="Ready")].status}',
+            o='jsonpath={.status.conditions[?(@.type=="Ready")]}',
         )
-        if not (ready.success and (ready.stdout.strip() == 'True')):
+        try:
+            condition = json.loads(ready.stdout or '')
+            readyState = condition.get('status', '')
+            transitionBefore = str(condition.get('lastTransitionTime', ''))
+        except (AttributeError, ValueError):
+            readyState = ''
+            transitionBefore = ''
+        if not (ready.success and (readyState == 'True')):
             logs.warning('Node `%s` is not Ready before the stop.', self.name)
             return False
-        # Read the `Ready` condition transition time before the stop: if the
-        # Node recovers before the condition wait below starts, the wait
-        # misses the `NotReady` period (a past transition never fires it),
-        # but a changed transition time still proves it happened.
-        transition = self.oc.Run(
-            'get',
-            f'Node/{self.name}',
-            o=(
-                'jsonpath={.status.conditions[?(@.type=="Ready")]'
-                '.lastTransitionTime}'
-            ),
-        )
-        transitionBefore = (
-            transition.stdout.strip() if transition.success else ''
-        )
-        # The `oc debug` session is expected to fail: it loses the
-        # connection once the kubelet stops. `oc` prints `Starting pod/`
-        # once its debug Pod is created, and `systemd-run` prints `Running
-        # timer as unit:` once the host timer is armed (`Running as unit:`
-        # on systemd before v239); the banner is printed before the debug
-        # container starts, so both markers are required to prove the
-        # command ran, and without them any Node condition change is
-        # unrelated to this stop. The output of an abnormally terminated
-        # process (a subprocess exception, such as the 90 sec. timeout) is
-        # discarded by `CmdExec.Run`: without the markers the stop stays
-        # unconfirmed — a `NotReady` Node alone cannot be attributed to
-        # this stop, and a stop without its timer armed would never restart
-        # the kubelet. The stop command is not idempotent: it arms a host
-        # `systemd` timer and stops the kubelet; exactly one attempt is
-        # enforced with `tryMax=1`.
+        # The `oc debug` session completes before the kubelet stops: the
+        # transient unit performs the stop on the host, after `systemd-run`
+        # returns. `oc` prints `Starting pod/` once the debug Pod is created,
+        # and `systemd-run` prints `Running as unit:` once the unit starts
+        # (`Running timer as unit:` on systemd before v239), so both markers
+        # plus a successful exit prove the unit was created. The output of
+        # an abnormally terminated process (a subprocess exception, such as
+        # the 90 sec. timeout) is discarded by `CmdExec.Run`: without the
+        # markers the stop stays unconfirmed. The command is not idempotent:
+        # exactly one attempt is enforced with `tryMax=1`.
         debug = self.oc.Run(
             'debug',
             f'Node/{self.name}',
             '--', 'chroot', '/host', 'sh', '-c',
             rf'''
-systemd-run --on-active={downMin}min systemctl start kubelet &&
-systemctl stop kubelet
+systemd-run sh -c '
+systemctl stop kubelet &&
+sleep {downMin}min &&
+systemctl start kubelet'
             '''.strip(),
             tryMax=1,
             spPars={'timeout': 90},
         )
         debugOut = (debug.stdout or '') + (debug.stderr or '')
-        timerArmed = (
+        unitArmed = (
             ('Running as unit:' in debugOut) or
             ('Running timer as unit:' in debugOut)
         )
         if (debug.exitStat < 0):
-            # Deliberate trade-off: the command may have run (kubelet
-            # stopped, timer armed) with only its output lost, e.g. when
+            # Deliberate trade-off: the unit may have been created (stop
+            # and restart scheduled) with only its output lost, e.g. when
             # `oc debug` outlives the 90 sec. timeout. Without proof of the
-            # armed timer the stop is not confirmed; if the timer was armed,
-            # it still restarts the kubelet.
+            # armed unit the stop is not confirmed; if the unit was created,
+            # it still stops and restarts the kubelet.
             logs.warning(
                 'Stop command result on Node `%s` is unconfirmed: the '
-                '`oc debug` output was lost. The kubelet may be stopped; if '
-                'the timer was armed, it restarts after %d min.',
+                '`oc debug` output was lost. The kubelet may be stopped; '
+                'if the unit was armed, it restarts after %d min.',
                 self.name, downMin,
             )
             return False
-        if (('Starting pod/' not in debugOut) or (not timerArmed)):
+        if (
+            (not debug.success) or
+            ('Starting pod/' not in debugOut) or
+            (not unitArmed)
+        ):
             logs.warning(
                 'Could not run the stop command on Node `%s`.', self.name,
             )
@@ -204,7 +184,8 @@ systemctl stop kubelet
             # The wait starts only after the `oc debug` command returns: a
             # `NotReady` period that already ended by then is invisible to
             # it. A changed transition time proves the Node was `NotReady`
-            # since the stop started, so the stop is still confirmed.
+            # since the stop started, so the stop is still confirmed. An
+            # empty re-read is not a transition and must not confirm.
             if (not transitionBefore): return False
             transition = self.oc.Run(
                 'get',
@@ -216,7 +197,8 @@ systemctl stop kubelet
             )
             if (
                 (not transition.success) or
-                (transition.stdout.strip() == transitionBefore)
+                (not (transitionAfter := transition.stdout.strip())) or
+                (transitionAfter == transitionBefore)
             ): return False
         logs.info(
             'Stopped kubelet on Node `%s` for %d min.', self.name, downMin,

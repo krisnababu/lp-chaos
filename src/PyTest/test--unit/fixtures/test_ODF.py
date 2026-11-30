@@ -47,7 +47,7 @@ def TestBoundaries(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     cephFactory = mock.Mock()
     ceph = cephFactory.return_value
     ceph.EnableTools.return_value = ('synthetic-sc', 'synthetic-uid')
-    ceph.Health.return_value = ('HEALTH_OK', set())
+    ceph.GetHealth.return_value = ('HEALTH_OK', set())
     sysModule = SimpleNamespace(
         exc_info=mock.Mock(return_value=(None, None, None)),
     )
@@ -108,7 +108,7 @@ def test__DEF__FXT_CFG_FallsBackToExpandedHomePath(
 
 
 @pytest.mark.parametrize(
-    'field', ['cli', 'ns', 'fxtInf', 'testPars', 'storage'],
+    'field', ['cli', 'ns', 'fxtInf', 'testPars', 'storClusters'],
 )
 def test_FxtODF_YieldsFrozenObjectAndRestoresToolbox(
     testBoundaries: SimpleNamespace,
@@ -125,10 +125,9 @@ def test_FxtODF_YieldsFrozenObjectAndRestoresToolbox(
         assert isinstance(context, MUT.FxtObjODF)
         assert (
             {item.name for item in dataclasses.fields(context)} ==
-            {'cli', 'ns', 'fxtInf', 'testPars', 'storage'}
+            {'cli', 'ns', 'fxtInf', 'testPars', 'storClusters'}
         )
-        assert isinstance(context.storage, MUT.ODFstorage)
-        assert (context.storage.ceph is testBoundaries.ceph)
+        assert (context.storClusters == [testBoundaries.ceph])
         assert (context.fxtInf is testBoundaries.final.fxtInf)
         assert (context.testPars is testBoundaries.final.testPars)
         assert (context.cli.oc is ocFactory.return_value)
@@ -143,7 +142,7 @@ def test_FxtODF_YieldsFrozenObjectAndRestoresToolbox(
             'synthetic-ns', oc=ocFactory.return_value,
         )
         testBoundaries.ceph.EnableTools.assert_called_once_with(timeout='7m')
-        testBoundaries.ceph.Health.assert_called_once_with()
+        testBoundaries.ceph.GetHealth.assert_called_once_with()
         testBoundaries.ceph.DisableTools.assert_not_called()
         original = getattr(context, field)
         with pytest.raises(dataclasses.FrozenInstanceError):
@@ -161,17 +160,16 @@ def test_FxtODF_YieldsFrozenObjectAndRestoresToolbox(
         generator.close()
 
 
-def test_FxtODF_YieldsTheClusterStorageAndKeepsDiscoveryLazy(
+def test_FxtODF_YieldsTheStorageClustersAndKeepsDiscoveryLazy(
     testBoundaries: SimpleNamespace,
 ) -> None:
     ocFactory = mock.Mock()
     generator = MUT.FxtODF.__wrapped__(SimpleNamespace(), ocFactory)
     try:
         context = next(generator)
-        # The storage holds the fixture's `Ceph` instance, so its health and
-        # MDS operations are the cluster's own.
-        assert isinstance(context.storage, MUT.ODFstorage)
-        assert (context.storage.ceph is testBoundaries.ceph)
+        # The `storClusters` hold the fixture's `Ceph` instance, so its
+        # health and MDS operations are the cluster's own.
+        assert (context.storClusters == [testBoundaries.ceph])
         # Lazy: the fixture setup queries neither the MDS states nor the ODF
         # file system.
         testBoundaries.ceph.GetMDSstates.assert_not_called()
@@ -207,11 +205,11 @@ def test_FxtODF_SkipsHealthCheckWhenDisabled(
     testBoundaries: SimpleNamespace,
 ) -> None:
     testBoundaries.cephCfg.chkHealth = False
-    testBoundaries.ceph.Health.return_value = ('HEALTH_ERR', {'X'})
+    testBoundaries.ceph.GetHealth.return_value = ('HEALTH_ERR', {'X'})
     generator = MUT.FxtODF.__wrapped__(SimpleNamespace(), mock.Mock())
     try:
-        assert (next(generator).storage.ceph is testBoundaries.ceph)
-        testBoundaries.ceph.Health.assert_not_called()
+        assert (next(generator).storClusters == [testBoundaries.ceph])
+        testBoundaries.ceph.GetHealth.assert_not_called()
     finally:
         generator.close()
 
@@ -222,7 +220,7 @@ def test_FxtODF_RaisesWhenUnhealthyAndRestoresToolbox(
     toolsOwner: object,
 ) -> None:
     testBoundaries.ceph.EnableTools.return_value = toolsOwner
-    testBoundaries.ceph.Health.return_value = (
+    testBoundaries.ceph.GetHealth.return_value = (
         'HEALTH_WARN', {'MDS_SLOW_METADATA_IO', 'FS_DEGRADED'},
     )
     error = RuntimeError('primary')
@@ -253,7 +251,7 @@ def test_FxtODF_RaisesWhenToolboxUnavailable(
 
     with pytest.raises(RuntimeError) as raised: next(generator)
     assert (raised.value is error)
-    testBoundaries.ceph.Health.assert_not_called()
+    testBoundaries.ceph.GetHealth.assert_not_called()
     testBoundaries.ceph.DisableTools.assert_called_once_with(None)
 
 

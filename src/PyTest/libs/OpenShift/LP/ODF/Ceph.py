@@ -40,7 +40,7 @@ class Ceph:
         self.oc = oc or OCcli(n=ns)
         self.MDS = MDS(self)
 
-    def _StorageCluster(self) -> tuple[str, str, bool]:
+    def _GetStorageCluster(self) -> tuple[str, str, bool]:
         '''
         Query the `StorageCluster` via `oc get`.
 
@@ -124,7 +124,7 @@ class Ceph:
             available within the given time. In the latter case, a toolbox
             enabled by this call is disabled again (best effort).
         '''
-        (name, uid, toolsOn) = self._StorageCluster()
+        (name, uid, toolsOn) = self._GetStorageCluster()
         # Any exit other than success, from the enable patch or the waits,
         # including an exception or an interrupt (e.g. Ctrl-C while the
         # patch is in flight, so its result is unknown), rolls back a toolbox
@@ -171,7 +171,7 @@ class Ceph:
             The `StorageCluster` lookup or patch failed.
         '''
         if (owner is None): return
-        (name, uid, toolsOn) = self._StorageCluster()
+        (name, uid, toolsOn) = self._GetStorageCluster()
         if ((name, uid) != owner):
             logs.warning(
                 'Not disabling Ceph toolbox: `StorageCluster/%s` was '
@@ -182,14 +182,10 @@ class Ceph:
         self._SetToolsEnabled(name, uid, False)
         logs.info('Disabled Ceph toolbox on `StorageCluster/%s`.', name)
 
-    def _ToolsPod(self, cmdTO: int = 60) -> str:
+    def _FindToolsPod(self, cmdTO: int = 60) -> str:
         '''
-        Find a Ready toolbox Pod on a Ready Node.
-
-        A Pod on a `NotReady` Node is not usable: with the Node's kubelet
-        down, the Pod's conditions are frozen at their last state, so it can
-        still report `Ready` while `oc exec` into it cannot run. Such a Pod
-        is skipped.
+        Find a Ready toolbox Pod on a Ready Node: a `Ready` Pod on a
+        `NotReady` Node cannot be exec'd into.
 
         :param cmdTO:
             Timeout (in sec.) for each of the Pod and Node lookups
@@ -266,7 +262,7 @@ class Ceph:
             isinstance(cmdTO, bool) or
             (cmdTO <= 0)
         ): raise ValueError('The `cmdTO` must be a positive integer.')
-        if not (toolsPod := self._ToolsPod(cmdTO)):
+        if not (toolsPod := self._FindToolsPod(cmdTO)):
             raise RuntimeError('No Ready Ceph toolbox Pod found.')
         cephCmd = ' '.join(args)
         result = self.oc.Run(
@@ -285,7 +281,7 @@ class Ceph:
                 f'Ceph command `{cephCmd}` returned invalid JSON.'
             ) from None
 
-    def Health(self) -> tuple[str, set[str]]:
+    def GetHealth(self) -> tuple[str, set[str]]:
         '''
         Query the Ceph health: `ceph health`.
 
@@ -312,7 +308,7 @@ class Ceph:
                 'Ceph health has no valid status or checks.'
             ) from None
 
-    def _FSmaps(self) -> dict[str, dict[str, Any]]:
+    def _GetFSmaps(self) -> dict[str, dict[str, Any]]:
         '''
         Query the MDS maps of all CephFS file systems: `ceph fs dump`.
 
@@ -348,7 +344,7 @@ class Ceph:
             The lookup failed, or not exactly one `CephFilesystem` is owned by
             the `StorageCluster`.
         '''
-        (scName, scUID, _) = self._StorageCluster()
+        (scName, scUID, _) = self._GetStorageCluster()
         result = self.oc.Run(
             'get',
             'CephFilesystem',
@@ -385,24 +381,35 @@ class Ceph:
 
         :return:
             A `dict` of MDS daemon name to a `tuple` of `(state, gid)`, where
-            `gid` is the daemon's Ceph instance ID as a `str`: the `gid`
-            field of its MDS map entry (a JSON number), or the map key when
-            the entry has no `gid` field. The monitor assigns a new GID each
-            time a daemon starts, so a restarted daemon has a different `gid`
-            even when it regains the same name and state.
+            `gid` is the daemon's Ceph instance ID as a `str`: the entry's
+            `gid` field, or the map key when it is GID-shaped (`<gid>` or
+            `gid_<gid>`). The monitor assigns a new GID each time a daemon
+            starts, so a restarted daemon has a different `gid` even when it
+            regains the same name and state.
 
         :raises RuntimeError:
-            The command failed, returned no MDS map, or has no file system
-            `fsName`.
+            The command failed, returned no MDS map, has no file system
+            `fsName`, or an entry carries no GID (a rank key alone is not an
+            instance identity).
         '''
-        if ((fsMap := self._FSmaps().get(fsName)) is None):
+        if ((fsMap := self._GetFSmaps().get(fsName)) is None):
             raise RuntimeError(f'No CephFS file system `{fsName}`.')
         try:
-            return {
-                mds['name']: (mds['state'], str(mds.get('gid', gid)))
-                for (gid, mds) in fsMap['info'].items()
-            }
-        except (AttributeError, KeyError, TypeError):
+            daemons: dict[str, tuple[str, str]] = {}
+            for (key, mds) in fsMap['info'].items():
+                # A GID identifies the daemon instance; a rank does not: a
+                # replacement daemon can occupy the same rank, so a rank key
+                # alone cannot prove the instance stayed the same. The map
+                # key is a fallback only when it is GID-shaped.
+                if ('gid' in mds): gid = str(mds['gid'])
+                elif (
+                    (match := re.fullmatch(r'(?:gid_)?(\d+)', key))
+                    is not None
+                ): gid = match.group(1)
+                else: raise ValueError()
+                daemons[mds['name']] = (mds['state'], gid)
+            return daemons
+        except (AttributeError, KeyError, TypeError, ValueError):
             raise RuntimeError(
                 'Ceph file system dump has no MDS map.'
             ) from None
@@ -446,15 +453,17 @@ class MDS:
         Discover the active and standby-replay MDS daemons of one CephFS file
         system, and their Pods' Nodes.
 
-        Exposed as the bound `fxtODF.storage.ceph.MDS.Discover(...)` operation
+        Exposed as the bound
+        `fxtODF.storClusters[0].MDS.Discover(...)` operation
         (see `FxtODF()`), which supplies the Ceph context. The discovery is
-        read-only: it runs only when requested, changes nothing, and has no
-        teardown. Each call queries the current MDS roles; its result is
-        a snapshot (`MDSdiscovery`), never a cached mapping. The snapshot is
-        not atomic: it combines separate Ceph and Kubernetes reads, and a
-        change after the final read is outside it. A caller about to act on
-        a daemon's Node should revalidate the target right before acting,
-        e.g. with `daemon.Pod()`.
+        read-only: it changes nothing and has no teardown. Each call queries
+        the current MDS roles; its result is a snapshot (`MDSdiscovery`),
+        never a cached mapping, so discover again after a failover. The
+        snapshot combines separate Ceph and Kubernetes reads: it cannot
+        guarantee the roles or Pod placements are still current at the
+        point of use. Revalidate right before acting — discover again for
+        the current roles, or `daemon.FindPod()` for one named daemon's
+        current Pod placement.
 
         :param fsName:
             The CephFS file system name (default: `''`, the file system created
@@ -493,7 +502,7 @@ class MDS:
         pods = {}
         nodes = {}
         for daemon in (active, standby):
-            (pod, nodeName) = daemon.Pod()
+            (pod, nodeName) = daemon.FindPod()
             if not pod:
                 raise RuntimeError(
                     f'Prerequisites not met: no Running Pod for MDS '
@@ -510,7 +519,7 @@ class MDS:
         # still detected. The Ceph and Kubernetes reads are separate, not
         # atomic: a change after the final read is outside the snapshot.
         for daemon in (active, standby):
-            if (daemon.Pod() != pods[daemon.name]):
+            if (daemon.FindPod() != pods[daemon.name]):
                 raise RuntimeError(
                     f'Prerequisites not met: the Pod of MDS `{daemon.name}` '
                     'changed during discovery; discover again.'
@@ -528,7 +537,7 @@ class MDS:
             stbyNode=nodes[standby.name],
         )
 
-    def Fail(self, name: str) -> None:
+    def MarkFail(self, name: str) -> None:
         '''
         Mark an MDS daemon as failed, to trigger a failover:
         `ceph mds fail <name>`.
@@ -561,7 +570,7 @@ class MDSDaemon:
         self.name = name
         self.ceph = ceph
 
-    def Pod(self, exclNode: str = '') -> tuple[str, str]:
+    def FindPod(self, exclNode: str = '') -> tuple[str, str]:
         '''
         Find a `Running` Pod of this daemon that is not being deleted.
 
@@ -594,7 +603,7 @@ class MDSDaemon:
             return (pod['metadata']['name'], nodeName)
         return ('', '')
 
-    def FDstat(
+    def GetFDstat(
         self,
         node: Node,
         cmdTO: int = 60,
@@ -671,12 +680,12 @@ done
         except ValueError: return None
         return (pid, fdCount, fdLimit)
 
-    def LogCount(self, pod: str, pattern: str, since: str = '60s') -> int:
+    def CountLogLines(self, pod: str, pattern: str, since: str = '60s') -> int:
         '''
         Count this daemon's recent `mds` container log lines matching a
         pattern (case-insensitive): `oc logs <pod> -c mds --since=<since>`.
 
-        :param pod:     Pod name, as returned by `Pod()`.
+        :param pod:     Pod name, as returned by `FindPod()`.
         :param pattern: Regular expression to search for.
         :param since:   Log time window (default: `60s`).
 
@@ -708,8 +717,9 @@ class MDSdiscovery:
     '''
     The result of one CephFS MDS discovery (`MDS.Discover()`).
 
-    A snapshot: it reflects the MDS roles at discovery time only. Discover
-    again to see the current roles, e.g. after a failover.
+    A snapshot: it reflects the MDS roles and Pod placements at discovery
+    time only. Discover again to see the current roles, e.g. after a
+    failover.
 
     Can be sub-classed to add fields. Sub-classes must also be decorated with
     `@dataclass(frozen=True)`.

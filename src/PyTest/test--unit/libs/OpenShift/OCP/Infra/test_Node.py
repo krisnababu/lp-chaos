@@ -108,29 +108,29 @@ def test_RunOnHost_RejectsInvalidTimeout(
     workerNode.oc.Run.assert_not_called()
 
 
-@pytest.mark.parametrize('timerMarker', [
+@pytest.mark.parametrize('unitMarker', [
     'Running timer as unit: run-u123.timer',
     'Running as unit: run-r123.service',
 ])
 @pytest.mark.parametrize('timeout', [None, '15m'])
-@pytest.mark.parametrize('debugSuccess', [False, True])
-def test_TempStopKubelet_ArmsTimerThenWaitsForNotReadyWhenReady(
+def test_TempStopKubelet_ArmsUnitThenWaitsForNotReadyWhenReady(
     workerNode: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
-    timerMarker: str,
+    unitMarker: str,
     timeout: str | None,
-    debugSuccess: bool,
 ) -> None:
-    # The `oc debug` exit code is ignored: its stream is expected to break
-    # when the kubelet stops; its output must show the created debug Pod and
-    # the armed host timer, in either `systemd-run` spelling.
+    # The transient unit performs the stop on the host after `oc debug`
+    # returns, so the session completes with the debug-Pod banner, the unit
+    # marker, and a successful exit; either `systemd-run` spelling of the
+    # unit marker is accepted.
     workerNode.oc.Run.side_effect = [
-        CommandResult(True, 'True\n'),
-        CommandResult(True, '2026-11-24T10:00:00Z\n'),
         CommandResult(
-            debugSuccess, '',
-            f'Starting pod/worker-a-debug-abc12 ... {timerMarker} '
-            '... connection refused',
+            True,
+            '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}',
+        ),
+        CommandResult(
+            True, '',
+            f'Starting pod/worker-a-debug-abc12 ... {unitMarker}',
         ),
         CommandResult(True),
     ]
@@ -145,23 +145,17 @@ def test_TempStopKubelet_ArmsTimerThenWaitsForNotReadyWhenReady(
         mock.call(
             'get',
             'Node/worker-a',
-            o='jsonpath={.status.conditions[?(@.type=="Ready")].status}',
-        ),
-        mock.call(
-            'get',
-            'Node/worker-a',
-            o=(
-                'jsonpath={.status.conditions[?(@.type=="Ready")]'
-                '.lastTransitionTime}'
-            ),
+            o='jsonpath={.status.conditions[?(@.type=="Ready")]}',
         ),
         mock.call(
             'debug',
             'Node/worker-a',
             '--', 'chroot', '/host', 'sh', '-c',
             (
-                'systemd-run --on-active=40min systemctl start kubelet &&\n'
-                'systemctl stop kubelet'
+                "systemd-run sh -c '\n"
+                'systemctl stop kubelet &&\n'
+                'sleep 40min &&\n'
+                "systemctl start kubelet'"
             ),
             tryMax=1,
             spPars={'timeout': 90},
@@ -184,6 +178,11 @@ def test_TempStopKubelet_ArmsTimerThenWaitsForNotReadyWhenReady(
         True, '',
         'Starting pod/worker-a-debug-abc12 ... container never started',
     ),
+    CommandResult(
+        False, '',
+        'Starting pod/worker-a-debug-abc12 ... Running as unit: '
+        'run-r123.service',
+    ),
 ])
 def test_TempStopKubelet_FailsWhenStopCommandNeverRan(
     workerNode: SimpleNamespace,
@@ -191,16 +190,20 @@ def test_TempStopKubelet_FailsWhenStopCommandNeverRan(
     debugResult: CmdRes,
 ) -> None:
     # The `Starting pod/` banner is printed before the debug container
-    # starts: without the `Running as unit:` timer marker, the stop command
-    # never provably reached the host.
+    # starts, and the unit marker proves the transient unit was created:
+    # without both markers and a successful exit, the stop command never
+    # provably ran — even when both markers are present but the command
+    # itself failed.
     workerNode.oc.Run.side_effect = [
-        CommandResult(True, 'True\n'),
-        CommandResult(True, '2026-11-24T10:00:00Z\n'),
+        CommandResult(
+            True,
+            '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}',
+        ),
         debugResult,
     ]
 
     assert (workerNode.node.TempStopKubelet(40) is False)
-    assert (len(workerNode.oc.Run.call_args_list) == 3)
+    assert (len(workerNode.oc.Run.call_args_list) == 2)
     assert ('Could not run the stop command on Node `worker-a`.' in caplog.text)
     assert ('Stopped kubelet' not in caplog.text)
 
@@ -212,12 +215,14 @@ def test_TempStopKubelet_ReturnsFalseWhenStopIsUnconfirmed(
     exitStat: int,
 ) -> None:
     # The output of an abnormally terminated `oc debug` is discarded:
-    # without the timer marker there is no proof the restart timer was
-    # armed, so a confirmed stop is not reported even if the Node goes
+    # without the unit marker there is no proof the transient unit was
+    # created, so a confirmed stop is not reported even if the Node goes
     # `NotReady` for an unrelated reason.
     workerNode.oc.Run.side_effect = [
-        CommandResult(True, 'True\n'),
-        CommandResult(True, '2026-11-24T10:00:00Z\n'),
+        CommandResult(
+            True,
+            '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}',
+        ),
         CmdRes(
             '', "Command '['oc']' timed out after 90 seconds",
             exitStat, False,
@@ -226,11 +231,11 @@ def test_TempStopKubelet_ReturnsFalseWhenStopIsUnconfirmed(
     ]
 
     assert (workerNode.node.TempStopKubelet(40) is False)
-    assert (len(workerNode.oc.Run.call_args_list) == 3)
+    assert (len(workerNode.oc.Run.call_args_list) == 2)
     assert (
         'Stop command result on Node `worker-a` is unconfirmed: the '
         '`oc debug` output was lost. The kubelet may be stopped; if the '
-        'timer was armed, it restarts after 40 min.' in caplog.text
+        'unit was armed, it restarts after 40 min.' in caplog.text
     )
     assert ('Stopped kubelet' not in caplog.text)
 
@@ -247,18 +252,20 @@ def test_TempStopKubelet_WaitsAfterTheStopCommandRan(
     transitionAfter: str,
     expected: bool,
 ) -> None:
-    # The stop command provably ran (banner + timer marker): the Node
+    # The stop command provably ran (banner + unit marker + exit): the Node
     # condition wait decides. A wait that starts after the Node already
     # recovered still detects the outage: the `NotReady` period changed the
     # `Ready` condition transition time read before the stop.
     caplog.set_level('INFO')
     workerNode.oc.Run.side_effect = [
-        CommandResult(True, 'True\n'),
-        CommandResult(True, '2026-11-24T10:00:00Z\n'),
         CommandResult(
-            False, '',
-            'Starting pod/worker-a-debug-abc12 ... Running timer as unit: '
-            'run-u123.timer ... connection refused',
+            True,
+            '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}',
+        ),
+        CommandResult(
+            True, '',
+            'Starting pod/worker-a-debug-abc12 ... Running as unit: '
+            'run-r123.service',
         ),
         CommandResult(waitSuccess),
         CommandResult(True, transitionAfter),
@@ -266,7 +273,7 @@ def test_TempStopKubelet_WaitsAfterTheStopCommandRan(
 
     assert (workerNode.node.TempStopKubelet(40) is expected)
     assert (
-        len(workerNode.oc.Run.call_args_list) == (4 if waitSuccess else 5)
+        len(workerNode.oc.Run.call_args_list) == (3 if waitSuccess else 4)
     )
     assert ('Could not run the stop command' not in caplog.text)
     assert (
@@ -283,44 +290,56 @@ def test_TempStopKubelet_ReturnsFalseWithoutTransitionBaseline(
     # Without the pre-stop transition time, a failed wait cannot fall back
     # to the changed-transition check.
     workerNode.oc.Run.side_effect = [
-        CommandResult(True, 'True\n'),
-        CommandResult(False, ''),
+        CommandResult(True, '{"status":"True"}'),
         CommandResult(
-            False, '',
-            'Starting pod/worker-a-debug-abc12 ... Running timer as unit: '
-            'run-u123.timer ... connection refused',
+            True, '',
+            'Starting pod/worker-a-debug-abc12 ... Running as unit: '
+            'run-r123.service',
         ),
         CommandResult(waitSuccess),
     ]
 
     assert (workerNode.node.TempStopKubelet(40) is waitSuccess)
-    assert (len(workerNode.oc.Run.call_args_list) == 4)
-
-
-def test_TempStopKubelet_ReturnsFalseWhenTransitionRecheckFails(
-    workerNode: SimpleNamespace,
-) -> None:
-    workerNode.oc.Run.side_effect = [
-        CommandResult(True, 'True\n'),
-        CommandResult(True, '2026-11-24T10:00:00Z\n'),
-        CommandResult(
-            False, '',
-            'Starting pod/worker-a-debug-abc12 ... Running timer as unit: '
-            'run-u123.timer ... connection refused',
-        ),
-        CommandResult(False),
-        CommandResult(False, ''),
-    ]
-
-    assert (workerNode.node.TempStopKubelet(40) is False)
-    assert (len(workerNode.oc.Run.call_args_list) == 5)
+    assert (len(workerNode.oc.Run.call_args_list) == 3)
 
 
 @pytest.mark.parametrize(('success', 'stdout'), [
-    (False, 'True'),
-    (True, 'False'),
-    (True, 'Unknown'),
+    (False, ''),
     (True, ''),
+    (True, '\n'),
+])
+def test_TempStopKubelet_ReturnsFalseWhenTransitionRecheckIsNotAChange(
+    workerNode: SimpleNamespace,
+    success: bool,
+    stdout: str,
+) -> None:
+    # A failed or empty transition re-read is not a transition change: it
+    # must not confirm the stop.
+    workerNode.oc.Run.side_effect = [
+        CommandResult(
+            True,
+            '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}',
+        ),
+        CommandResult(
+            True, '',
+            'Starting pod/worker-a-debug-abc12 ... Running as unit: '
+            'run-r123.service',
+        ),
+        CommandResult(False),
+        CommandResult(success, stdout),
+    ]
+
+    assert (workerNode.node.TempStopKubelet(40) is False)
+    assert (len(workerNode.oc.Run.call_args_list) == 4)
+
+
+@pytest.mark.parametrize(('success', 'stdout'), [
+    (False, '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}'),
+    (True, '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"False"}'),
+    (True, '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"Unknown"}'),
+    (True, ''),
+    (True, 'not JSON'),
+    (True, '[]'),
 ])
 def test_TempStopKubelet_ReturnsFalseWithoutStopWhenNotReady(
     workerNode: SimpleNamespace,
