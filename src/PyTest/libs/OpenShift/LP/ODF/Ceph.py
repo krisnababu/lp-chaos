@@ -39,9 +39,10 @@ class Ceph:
         self.namespace = ns
         self.oc = oc or OCcli(n=ns)
         self.MDS = MDS(self)
-        # The `(name, uid)` of the `StorageCluster` this instance enabled the
-        # Ceph toolbox on, for `DisableTools()`; `None` while it enabled none.
-        self._toolsOwner: Optional[tuple[str, str]] = None
+        # The `(name, uid)` identity of the `StorageCluster` this instance
+        # enabled the Ceph toolbox on, for `DisableTools()` and any future
+        # use; `None` while it enabled none.
+        self.storCluster: Optional[tuple[str, str]] = None
 
     def _GetStorageCluster(self) -> tuple[str, str, bool]:
         '''
@@ -118,10 +119,10 @@ class Ceph:
         Enable the Ceph toolbox, if not already enabled, and wait for it to be
         available.
 
-        An enable by this call is recorded on this instance, as the
-        `StorageCluster` `(name, uid)`, for `DisableTools()` to restore the
-        original state. An already-enabled toolbox is not recorded: it is not
-        this instance's to disable.
+        An enable by this call is recorded on this instance, in `storCluster`
+        as the `StorageCluster` `(name, uid)`, for `DisableTools()` to restore
+        the original state. An already-enabled toolbox is not recorded: it is
+        not this instance's to disable.
 
         :param timeout:
             Maximum time to wait for each of toolbox Deployment creation and
@@ -144,7 +145,7 @@ class Ceph:
                 # Recorded before the patch: an interrupt can leave the
                 # patch result unknown, and the rollback must still cover a
                 # patch the API server committed.
-                self._toolsOwner = (name, uid)
+                self.storCluster = (name, uid)
                 self._SetToolsEnabled(name, uid, True)
                 logs.info(
                     'Enabled Ceph toolbox on `StorageCluster/%s`.', name,
@@ -172,7 +173,7 @@ class Ceph:
         Disable the Ceph toolbox, only if this instance enabled it via
         `EnableTools()`, and only on the same `StorageCluster`.
 
-        Nothing is done while this instance has no enable recorded, if the
+        Nothing is done while `storCluster` is `None`, if the
         `StorageCluster` it enabled the toolbox on was replaced since (a
         recreated `StorageCluster` of the same name is not this call's to
         change), or if the toolbox is already disabled. The recorded enable
@@ -182,20 +183,20 @@ class Ceph:
         :raises RuntimeError:
             The `StorageCluster` lookup or patch failed.
         '''
-        if (self._toolsOwner is None): return
+        if (self.storCluster is None): return
         (name, uid, toolsOn) = self._GetStorageCluster()
-        if ((name, uid) != self._toolsOwner):
+        if ((name, uid) != self.storCluster):
             logs.warning(
                 'Not disabling Ceph toolbox: `StorageCluster/%s` was '
                 'replaced since the enable.', name,
             )
-            self._toolsOwner = None
+            self.storCluster = None
             return
         if not toolsOn:
-            self._toolsOwner = None
+            self.storCluster = None
             return
         self._SetToolsEnabled(name, uid, False)
-        self._toolsOwner = None
+        self.storCluster = None
         logs.info('Disabled Ceph toolbox on `StorageCluster/%s`.', name)
 
     def _FindToolsPod(self, cmdTO: int = 60) -> str:

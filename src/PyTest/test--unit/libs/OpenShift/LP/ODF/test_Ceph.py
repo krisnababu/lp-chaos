@@ -212,7 +212,7 @@ def test_EnableTools_PatchesThenWaitsWhenDisabled(
     else: cephCluster.ceph.EnableTools(timeout=timeout)
 
     assert (
-        cephCluster.ceph._toolsOwner == ('ocs-storagecluster', 'sc-uid-1')
+        cephCluster.ceph.storCluster == ('ocs-storagecluster', 'sc-uid-1')
     )
     expTO = '10m' if (timeout is None) else timeout
     assert (cephCluster.oc.Run.call_args_list == [
@@ -257,7 +257,7 @@ def test_EnableTools_OnlyWaitsWhenEnabled(
 
     cephCluster.ceph.EnableTools()
 
-    assert (cephCluster.ceph._toolsOwner is None)
+    assert (cephCluster.ceph.storCluster is None)
     assert ([
         call.args[0] for call in cephCluster.oc.Run.call_args_list
     ] == ['wait', 'wait'])
@@ -400,12 +400,12 @@ def test_DisableTools_SkipsWhenAlreadyDisabled(
         'ocs-storagecluster', 'sc-uid-1', False,
     )
 
-    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
 
     cephCluster.ceph.DisableTools()
 
     cephCluster.oc.Run.assert_not_called()
-    assert (cephCluster.ceph._toolsOwner is None)
+    assert (cephCluster.ceph.storCluster is None)
 
 
 def test_DisableTools_SkipsWhenNoEnableIsRecorded(
@@ -437,7 +437,7 @@ def test_DisableTools_SkipsWhenStorageClusterWasReplaced(
     cephCluster.oc.Run.return_value = CommandResult(True)
     caplog.set_level('INFO')
 
-    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
 
     cephCluster.ceph.DisableTools()
 
@@ -446,7 +446,7 @@ def test_DisableTools_SkipsWhenStorageClusterWasReplaced(
         'Not disabling Ceph toolbox: `StorageCluster/'
         f'{name}` was replaced since the enable.' in caplog.text
     )
-    assert (cephCluster.ceph._toolsOwner is None)
+    assert (cephCluster.ceph.storCluster is None)
 
 
 def test_DisableTools_PatchesWhenEnabledByThisInstance(
@@ -460,7 +460,7 @@ def test_DisableTools_PatchesWhenEnabledByThisInstance(
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
     caplog.set_level('INFO')
-    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
 
     cephCluster.ceph.DisableTools()
 
@@ -478,7 +478,7 @@ def test_DisableTools_PatchesWhenEnabledByThisInstance(
         'Disabled Ceph toolbox on `StorageCluster/ocs-storagecluster`.'
         in caplog.text
     )
-    assert (cephCluster.ceph._toolsOwner is None)
+    assert (cephCluster.ceph.storCluster is None)
 
 
 def test_DisableTools_RaisesWhenPatchFails(
@@ -490,7 +490,7 @@ def test_DisableTools_RaisesWhenPatchFails(
         'ocs-storagecluster', 'sc-uid-1', True,
     )
     cephCluster.oc.Run.return_value = CommandResult(False)
-    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
 
     with pytest.raises(
         RuntimeError,
@@ -502,7 +502,7 @@ def test_DisableTools_RaisesWhenPatchFails(
 
     # A failed disable keeps the enable recorded, so it can be retried.
     assert (
-        cephCluster.ceph._toolsOwner == ('ocs-storagecluster', 'sc-uid-1')
+        cephCluster.ceph.storCluster == ('ocs-storagecluster', 'sc-uid-1')
     )
 
 
