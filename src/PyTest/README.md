@@ -236,7 +236,7 @@ Use these Fixtures to provision VMs, communicate with their guests, and inject c
 | `fxtVM`       | Create VMs from a supplied or bundled YAML/Jinja template, with guest communication support.  | Per module    |
 | `fxtVMbyBR`   | Deploy VM workloads at scale through benchmark-runner's separate worker process.              | Per module    |
 | `fxtKrkn`     | Inject chaos into the CUT by running a Krkn Hub scenario.                                     | Per test      |
-| `fxtODF`      | Interact with ODF.                                                                            | Per test      |
+| `fxtODF`      | Access back-end storage via ODF.                                                              | Per test      |
 
 Both VM Fixtures return `vmList` and `vmCreate(...)` for additional batches. Setup waits for provisioning and, by default, VM startup/Ready; it is not a
 fire-and-forget background API. `vm.ssh` connects lazily when first used and supports guest commands, PowerShell, and file transfer. Ready does not prove guest
