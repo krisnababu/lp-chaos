@@ -63,8 +63,7 @@ by Kubernetes after the Node is `Ready` again.
 
 ## Cleanup
 
-`fxtODF` teardown disables the Ceph toolbox only if its setup enabled it, and only on the same `StorageCluster`: a recreated `StorageCluster` of
-the same name is not touched. Check that afterwards, outside the test, e.g.
+`fxtODF` teardown disables the Ceph toolbox only if it was disabled before setup. Check that afterwards, outside the test, e.g.
 `oc get StorageClusters -n openshift-storage -o jsonpath='{.items[0].spec.enableCephTools}'`: an assertion in the test body runs before teardown.
 `Discover()` changes nothing, so it has no teardown. The fixture does not restore cluster state changed by the test.
 

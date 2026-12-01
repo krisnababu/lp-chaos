@@ -102,10 +102,8 @@ def FxtODF(
     Ceph health. A setup failure is reported as a test error.
     Setup does not query the CephFS MDS topology; MDS discovery is lazy, via
     the yielded `storClusters[0].MDS.Discover()`.
-    Teardown disables the Ceph toolbox only if setup enabled it, and only on
-    the same `StorageCluster`: a recreated `StorageCluster` of the same name
-    is not touched. The fixture does not restore any other cluster state
-    changed by the test.
+    Teardown disables the Ceph toolbox only if it was disabled before setup.
+    The fixture does not restore any other cluster state changed by the test.
     The fixture assumes exclusive use of the CUT's `StorageCluster`: the
     toolbox lifecycle is not coordinated between concurrent fixture runs.
 
@@ -139,7 +137,7 @@ def FxtODF(
     )
     ceph = Ceph(fxtCfg.ns, oc=oc)
     try:
-        ceph.EnableTools(timeout=cephCfg.timeout.toolsReady)
+        ceph.EnableToolbox(timeout=cephCfg.timeout.toolsReady)
         if cephCfg.chkHealth:
             (status, checks) = ceph.GetHealth()
             if (status != 'HEALTH_OK'):
@@ -155,7 +153,7 @@ def FxtODF(
         )
     finally:
         primExc = sys.exc_info()[1]
-        try: ceph.DisableTools()
+        try: ceph.DisableToolbox()
         except Exception as error:
             logs.error('Could not disable Ceph toolbox: %s', error)
             if (primExc is None): raise

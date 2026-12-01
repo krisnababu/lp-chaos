@@ -37,7 +37,7 @@ class TestODF():
         )
         assert (mds.active.name != mds.standby.name)
         for (role, daemon, node) in (
-            ('active', mds.active, mds.activeNode),
+            ('active', mds.active, mds.actvNode),
             ('standby-replay', mds.standby, mds.stbyNode),
         ):
             (pod, nodeName) = daemon.FindPod()

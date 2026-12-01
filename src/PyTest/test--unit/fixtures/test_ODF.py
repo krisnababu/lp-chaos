@@ -7,6 +7,7 @@ from unittest import mock
 import pytest
 
 import fixtures.ODF as MUT
+from libs.OpenShift.LP.ODF.Ceph import MDS
 
 
 def LoadModule(
@@ -44,8 +45,10 @@ def TestBoundaries(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     namedDict = mock.Mock(
         side_effect=lambda *args, **kwargs: SimpleNamespace(**kwargs),
     )
-    cephFactory = mock.Mock()
+    # Autospecced: a call to a missing `Ceph` method fails.
+    cephFactory = mock.create_autospec(MUT.Ceph)
     ceph = cephFactory.return_value
+    ceph.MDS = mock.create_autospec(MDS, instance=True)
     ceph.GetHealth.return_value = ('HEALTH_OK', set())
     sysModule = SimpleNamespace(
         exc_info=mock.Mock(return_value=(None, None, None)),
@@ -140,16 +143,16 @@ def test_FxtODF_YieldsFrozenObjectAndRestoresToolbox(
         testBoundaries.cephFactory.assert_called_once_with(
             'synthetic-ns', oc=ocFactory.return_value,
         )
-        testBoundaries.ceph.EnableTools.assert_called_once_with(timeout='7m')
+        testBoundaries.ceph.EnableToolbox.assert_called_once_with(timeout='7m')
         testBoundaries.ceph.GetHealth.assert_called_once_with()
-        testBoundaries.ceph.DisableTools.assert_not_called()
+        testBoundaries.ceph.DisableToolbox.assert_not_called()
         original = getattr(context, field)
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(context, field, object())
         assert (getattr(context, field) is original)
         with pytest.raises(StopIteration):
             next(generator)
-        testBoundaries.ceph.DisableTools.assert_called_once_with()
+        testBoundaries.ceph.DisableToolbox.assert_called_once_with()
         testBoundaries.logs.info.assert_called_once_with(
             'The `fxtODF` fixture teardown complete.',
         )
@@ -231,14 +234,14 @@ def test_FxtODF_RaisesWhenUnhealthyAndRestoresToolbox(
             r"\['FS_DEGRADED', 'MDS_SLOW_METADATA_IO'\]."
         ),
     ): next(generator)
-    testBoundaries.ceph.DisableTools.assert_called_once_with()
+    testBoundaries.ceph.DisableToolbox.assert_called_once_with()
 
 
 def test_FxtODF_RaisesWhenToolboxUnavailable(
     testBoundaries: SimpleNamespace,
 ) -> None:
     error = RuntimeError('toolbox unavailable')
-    testBoundaries.ceph.EnableTools.side_effect = error
+    testBoundaries.ceph.EnableToolbox.side_effect = error
     testBoundaries.sysModule.exc_info.return_value = (
         RuntimeError, error, None,
     )
@@ -247,14 +250,14 @@ def test_FxtODF_RaisesWhenToolboxUnavailable(
     with pytest.raises(RuntimeError) as raised: next(generator)
     assert (raised.value is error)
     testBoundaries.ceph.GetHealth.assert_not_called()
-    testBoundaries.ceph.DisableTools.assert_called_once_with()
+    testBoundaries.ceph.DisableToolbox.assert_called_once_with()
 
 
 def test_FxtODF_RaisesTeardownErrorWithoutPrimaryException(
     testBoundaries: SimpleNamespace,
 ) -> None:
     error = RuntimeError('patch failed')
-    testBoundaries.ceph.DisableTools.side_effect = error
+    testBoundaries.ceph.DisableToolbox.side_effect = error
     generator = MUT.FxtODF.__wrapped__(SimpleNamespace(), mock.Mock())
     next(generator)
 
@@ -269,7 +272,7 @@ def test_FxtODF_RaisesTeardownErrorWithoutPrimaryException(
 def test_FxtODF_PreservesPrimaryExceptionOverTeardownError(
     testBoundaries: SimpleNamespace,
 ) -> None:
-    testBoundaries.ceph.DisableTools.side_effect = RuntimeError('patch')
+    testBoundaries.ceph.DisableToolbox.side_effect = RuntimeError('patch')
     primary = AssertionError('test failed')
     testBoundaries.sysModule.exc_info.return_value = (
         AssertionError, primary, None,

@@ -1,11 +1,13 @@
 import dataclasses
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
 
 import libs.OpenShift.LP.ODF.Ceph as MUT
+from libs.CustomTypes import NamedDict
 from libs.OpenShift.OCP.CLI.OC import OCcli
 from libs.OpenShift.OCP.Infra.Node import Node
 from libs.Utils.CmdExec import CmdRes
@@ -33,12 +35,50 @@ def CommandResult(
     return CmdRes(stdout, stderr, 0 if success else 1, success)
 
 
-def StgClusterResult(spec: dict | None = None) -> CmdRes:
-    stgCluster = {
-        'metadata': {'name': 'ocs-storagecluster', 'uid': 'sc-uid-1'},
-    }
-    if (spec is not None): stgCluster['spec'] = spec
-    return CommandResult(True, json.dumps({'items': [stgCluster]}))
+def StorCluster(
+    spec: dict | None = None,
+    name: str = 'ocs-storagecluster',
+) -> dict:
+    storCluster = {'metadata': {'name': name, 'uid': 'sc-uid-1'}}
+    if (spec is not None): storCluster['spec'] = spec
+    return storCluster
+
+
+def StorClusterResult(storCluster: dict) -> CmdRes:
+    return CommandResult(True, json.dumps({'items': [storCluster]}))
+
+
+def ToolboxResult(enabled: bool, name: str = 'ocs-storagecluster') -> CmdRes:
+    return StorClusterResult(StorCluster({'enableCephTools': enabled}, name))
+
+
+SC_ID = NamedDict(name='ocs-storagecluster', uid='sc-uid-1')
+DONE = CommandResult(True)
+READ_CALL = mock.call('get', 'StorageClusters', n='odf-ns', o='json')
+
+
+def PatchCall(enabled: bool, name: str = 'ocs-storagecluster') -> Any:
+    return mock.call(
+        'patch',
+        f'StorageCluster/{name}',
+        n='odf-ns',
+        type='json',
+        p=json.dumps([
+            {'op': 'add', 'path': '/spec/enableCephTools', 'value': enabled},
+        ]),
+    )
+
+
+def WaitCall(waitCond: str, timeout: str = '10m') -> Any:
+    return mock.call(
+        'wait',
+        'Deployment/rook-ceph-tools',
+        n='odf-ns',
+        **{'for': waitCond}, timeout=timeout,
+    )
+
+
+WAIT_CALLS = [WaitCall('create'), WaitCall('condition=Available')]
 
 
 def PodItem(
@@ -71,7 +111,7 @@ def test_Init_UsesSuppliedClient(
     cephCluster: SimpleNamespace,
     cephBoundaries: SimpleNamespace,
 ) -> None:
-    assert (cephCluster.ceph.namespace == 'odf-ns')
+    assert (cephCluster.ceph.ns == 'odf-ns')
     assert (cephCluster.ceph.oc is cephCluster.oc)
     cephBoundaries.ocFactory.assert_not_called()
 
@@ -79,14 +119,199 @@ def test_Init_UsesSuppliedClient(
 def test_Init_CreatesDefaultClient(cephBoundaries: SimpleNamespace) -> None:
     ceph = MUT.Ceph()
 
-    assert (ceph.namespace == 'openshift-storage')
+    assert (ceph.ns == 'openshift-storage')
     cephBoundaries.ocFactory.assert_called_once_with(n='openshift-storage')
     assert (ceph.oc is cephBoundaries.ocFactory.return_value)
+
+
+def test_Init_LeavesIdentityAndToolboxStateUnresolved(
+    cephCluster: SimpleNamespace,
+) -> None:
+    # Lazy: the instantiation makes no API call.
+    assert (cephCluster.ceph._storClustID is None)
+    assert (cephCluster.ceph.tbInitState is None)
+    cephCluster.oc.Run.assert_not_called()
 
 
 def test_Init_BindsTheMDSlayer(cephCluster: SimpleNamespace) -> None:
     assert (isinstance(cephCluster.ceph.MDS, MUT.MDS))
     assert (cephCluster.ceph.MDS.ceph is cephCluster.ceph)
+
+
+def test_storClustID_ResolvesOnFirstAccessThenCaches(
+    monkeypatch: pytest.MonkeyPatch,
+    cephCluster: SimpleNamespace,
+) -> None:
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorClustCRD')
+    MUT.Ceph._GetStorClustCRD.return_value = StorCluster()
+
+    storClustID = cephCluster.ceph.storClustID
+
+    assert (type(storClustID) is NamedDict)
+    assert (storClustID == SC_ID)
+    assert (cephCluster.ceph.storClustID is storClustID)
+    MUT.Ceph._GetStorClustCRD.assert_called_once_with(cephCluster.ceph)
+
+
+def test_storClustID_RaisesAndCachesNothingWithoutUID(
+    cephCluster: SimpleNamespace,
+) -> None:
+    cephCluster.oc.Run.side_effect = [
+        StorClusterResult({'metadata': {'name': 'ocs-storagecluster'}}),
+        StorClusterResult(StorCluster()),
+    ]
+
+    with pytest.raises(
+        RuntimeError,
+        match='Failed to get a valid `StorageCluster` in Namespace `odf-ns`.',
+    ): _ = cephCluster.ceph.storClustID
+    assert (cephCluster.ceph._storClustID is None)
+    assert (cephCluster.ceph.storClustID == SC_ID)
+    assert (cephCluster.oc.Run.call_args_list == ([READ_CALL] * 2))
+
+
+def test_storClustID_CachesNothingWhenTheLookupFails(
+    monkeypatch: pytest.MonkeyPatch,
+    cephCluster: SimpleNamespace,
+) -> None:
+    error = RuntimeError('lookup failed')
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorClustCRD')
+    MUT.Ceph._GetStorClustCRD.side_effect = [error, StorCluster()]
+
+    with pytest.raises(RuntimeError) as raised:
+        _ = cephCluster.ceph.storClustID
+    assert (raised.value is error)
+    assert (cephCluster.ceph._storClustID is None)
+    assert (cephCluster.ceph.storClustID == SC_ID)
+    assert (MUT.Ceph._GetStorClustCRD.call_count == 2)
+
+
+def test_storClustID_HasNoSetter(cephCluster: SimpleNamespace) -> None:
+    with pytest.raises(AttributeError, match='has no setter'):
+        cephCluster.ceph.storClustID = SC_ID
+    assert (cephCluster.ceph._storClustID is None)
+    cephCluster.oc.Run.assert_not_called()
+
+
+def test_storClustID_ResolvesLazilyWithoutRecordingToolboxState(
+    cephCluster: SimpleNamespace,
+) -> None:
+    # The identity lookup records no toolbox state: the first toolbox
+    # operation records it from its own read.
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(False), ToolboxResult(True), DONE, DONE,
+    ]
+
+    assert (cephCluster.ceph.storClustID == SC_ID)
+    assert (cephCluster.ceph.tbInitState is None)
+
+    cephCluster.ceph.EnableToolbox()
+
+    assert (cephCluster.ceph.tbInitState is True)
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL, READ_CALL] + WAIT_CALLS
+    ))
+
+
+def test__GetStorClustCRD_ReturnsTheResource(
+    cephCluster: SimpleNamespace,
+) -> None:
+    storCluster = StorCluster({'enableCephTools': True})
+    cephCluster.oc.Run.return_value = StorClusterResult(storCluster)
+
+    assert (cephCluster.ceph._GetStorClustCRD() == storCluster)
+    assert (cephCluster.oc.Run.call_args_list == [READ_CALL])
+    # A lookup only: it caches no identity and records no toolbox state.
+    assert (cephCluster.ceph._storClustID is None)
+    assert (cephCluster.ceph.tbInitState is None)
+
+
+@pytest.mark.parametrize('result', [
+    CommandResult(False, StorClusterResult(StorCluster()).stdout),
+    CommandResult(True, None),
+    CommandResult(True, 'not JSON'),
+    CommandResult(True, json.dumps({})),
+    CommandResult(True, json.dumps({'items': None})),
+    # Not a list: invalid, whatever its length.
+    CommandResult(True, json.dumps({'items': {}})),
+    CommandResult(True, json.dumps({'items': 'ab'})),
+    CommandResult(True, json.dumps({'items': [None]})),
+    CommandResult(True, json.dumps({'items': [{}]})),
+])
+def test__GetStorClustCRD_RaisesWhenTheLookupIsInvalid(
+    cephCluster: SimpleNamespace,
+    result: CmdRes,
+) -> None:
+    # A failed or malformed lookup is an error, not a `StorageCluster` count.
+    cephCluster.oc.Run.return_value = result
+
+    with pytest.raises(
+        RuntimeError,
+        match='Failed to get a valid `StorageCluster` in Namespace `odf-ns`.',
+    ): cephCluster.ceph._GetStorClustCRD()
+
+
+@pytest.mark.parametrize('metadata', [
+    None,
+    ['name', 'uid'],
+    {},
+    {'uid': 'sc-uid-1'},
+    {'name': 'ocs-storagecluster'},
+    {'name': '', 'uid': 'sc-uid-1'},
+    {'name': 'ocs-storagecluster', 'uid': ''},
+    {'name': 1, 'uid': 'sc-uid-1'},
+    {'name': 'ocs-storagecluster', 'uid': 1},
+])
+def test__GetStorClustCRD_RaisesWithoutValidNameAndUID(
+    cephCluster: SimpleNamespace,
+    metadata: object,
+) -> None:
+    cephCluster.oc.Run.return_value = StorClusterResult({'metadata': metadata})
+
+    with pytest.raises(
+        RuntimeError,
+        match='Failed to get a valid `StorageCluster` in Namespace `odf-ns`.',
+    ): cephCluster.ceph._GetStorClustCRD()
+
+
+@pytest.mark.parametrize('items', [
+    [],
+    [StorCluster(name='sc-a'), StorCluster(name='sc-b')],
+    # The count is checked before any item is inspected.
+    [None, None],
+])
+def test__GetStorClustCRD_RaisesWithoutExactlyOneStorageCluster(
+    cephCluster: SimpleNamespace,
+    items: list,
+) -> None:
+    # No `StorageCluster`, or several (ambiguous, so none is silently
+    # chosen): the lookup reports the count.
+    cephCluster.oc.Run.return_value = CommandResult(
+        True, json.dumps({'items': items}),
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        cephCluster.ceph._GetStorClustCRD()
+    assert (str(raised.value) == (
+        'Expected one `StorageCluster` in Namespace `odf-ns`, '
+        f'got: {len(items)}.'
+    ))
+
+
+def test__GetStorClustCRD_ReadsTheLiveResourceOnEachCall(
+    cephCluster: SimpleNamespace,
+) -> None:
+    # Nothing is cached: each call returns the live resource, so toolbox
+    # state changes are seen.
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(False), ToolboxResult(True), ToolboxResult(False),
+    ]
+
+    assert ([
+        cephCluster.ceph._GetStorClustCRD()['spec']['enableCephTools']
+        for _ in range(3)
+    ] == [False, True, False])
+    assert (cephCluster.oc.Run.call_args_list == ([READ_CALL] * 3))
 
 
 @pytest.mark.parametrize(('spec', 'expected'), [
@@ -96,89 +321,31 @@ def test_Init_BindsTheMDSlayer(cephCluster: SimpleNamespace) -> None:
     ({'enableCephTools': 'true'}, False),
     ({'enableCephTools': True}, True),
 ])
-def test__GetStorageCluster_ReturnsNameAndToolsState(
+def test__ToolboxIsEnabled_ReturnsToolboxStateWithoutAPIcall(
     cephCluster: SimpleNamespace,
     spec: dict | None,
     expected: bool,
 ) -> None:
-    cephCluster.oc.Run.return_value = StgClusterResult(spec)
-
-    assert (
-        cephCluster.ceph._GetStorageCluster() ==
-        ('ocs-storagecluster', 'sc-uid-1', expected)
-    )
-    cephCluster.oc.Run.assert_called_once_with(
-        'get',
-        'StorageClusters',
-        n='odf-ns',
-        o='json',
-    )
-
-
-@pytest.mark.parametrize('result', [
-    CommandResult(False, json.dumps({'items': [{'metadata': {'name': 'x'}}]})),
-    CommandResult(True, 'not JSON'),
-    CommandResult(True, json.dumps({})),
-    CommandResult(True, json.dumps({'items': []})),
-    CommandResult(True, json.dumps({'items': [{}]})),
-    CommandResult(True, json.dumps({'items': None})),
-])
-def test__GetStorageCluster_RaisesWithoutStorageCluster(
-    cephCluster: SimpleNamespace,
-    result: CmdRes,
-) -> None:
-    cephCluster.oc.Run.return_value = result
-
-    with pytest.raises(
-        RuntimeError,
-        match='No `StorageCluster` found in Namespace `odf-ns`.',
-    ): cephCluster.ceph._GetStorageCluster()
-
-
-def test__GetStorageCluster_RaisesWithMultipleStorageClusters(
-    cephCluster: SimpleNamespace,
-) -> None:
-    # More than one `StorageCluster` in the Namespace is ambiguous: the
-    # lookup must reject it instead of silently choosing one.
-    cephCluster.oc.Run.return_value = CommandResult(True, json.dumps({
-        'items': [
-            {'metadata': {'name': 'sc-a', 'uid': 'uid-a'}},
-            {'metadata': {'name': 'sc-b', 'uid': 'uid-b'}},
-        ],
-    }))
-
-    with pytest.raises(
-        RuntimeError,
-        match=(
-            'Expected one `StorageCluster` in Namespace `odf-ns`, '
-            'got: 2.'
-        ),
-    ): cephCluster.ceph._GetStorageCluster()
+    assert (cephCluster.ceph._ToolboxIsEnabled(StorCluster(spec)) is expected)
+    cephCluster.oc.Run.assert_not_called()
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-def test__SetToolsEnabled_PatchesStorageCluster(
+def test__SetToolbox_PatchesTheNamedStorageCluster(
     cephCluster: SimpleNamespace,
     enabled: bool,
 ) -> None:
-    cephCluster.oc.Run.return_value = CommandResult(True)
+    cephCluster.oc.Run.return_value = DONE
 
-    cephCluster.ceph._SetToolsEnabled('ocs-storagecluster', 'sc-uid-1', enabled)
+    cephCluster.ceph._SetToolbox('other-storagecluster', enabled)
 
-    cephCluster.oc.Run.assert_called_once_with(
-        'patch',
-        'StorageCluster/ocs-storagecluster',
-        n='odf-ns',
-        type='json',
-        p=json.dumps([
-            {'op': 'test', 'path': '/metadata/uid', 'value': 'sc-uid-1'},
-            {'op': 'add', 'path': '/spec/enableCephTools', 'value': enabled},
-        ]),
-    )
+    assert (cephCluster.oc.Run.call_args_list == [
+        PatchCall(enabled, 'other-storagecluster'),
+    ])
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-def test__SetToolsEnabled_RaisesWhenPatchFails(
+def test__SetToolbox_RaisesWhenPatchFails(
     cephCluster: SimpleNamespace,
     enabled: bool,
 ) -> None:
@@ -190,88 +357,97 @@ def test__SetToolsEnabled_RaisesWhenPatchFails(
             f'Failed to {"enable" if enabled else "disable"} Ceph toolbox '
             'on `StorageCluster/ocs-storagecluster`.'
         ),
-    ): cephCluster.ceph._SetToolsEnabled(
-        'ocs-storagecluster', 'sc-uid-1', enabled,
-    )
+    ): cephCluster.ceph._SetToolbox('ocs-storagecluster', enabled)
 
 
 @pytest.mark.parametrize('timeout', [None, '5m'])
-def test_EnableTools_PatchesThenWaitsWhenDisabled(
-    monkeypatch: pytest.MonkeyPatch,
+def test_EnableToolbox_PatchesThenWaitsWhenDisabled(
     cephCluster: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
     timeout: str | None,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
-    )
-    cephCluster.oc.Run.return_value = CommandResult(True)
+    cephCluster.oc.Run.side_effect = [ToolboxResult(False), DONE, DONE, DONE]
     caplog.set_level('INFO')
-    if (timeout is None): cephCluster.ceph.EnableTools()
-    else: cephCluster.ceph.EnableTools(timeout=timeout)
+    if (timeout is None): cephCluster.ceph.EnableToolbox()
+    else: cephCluster.ceph.EnableToolbox(timeout=timeout)
 
-    assert (
-        cephCluster.ceph.storCluster == ('ocs-storagecluster', 'sc-uid-1')
-    )
     expTO = '10m' if (timeout is None) else timeout
     assert (cephCluster.oc.Run.call_args_list == [
-        mock.call(
-            'patch',
-            'StorageCluster/ocs-storagecluster',
-            n='odf-ns',
-            type='json',
-            p=json.dumps([
-                {'op': 'test', 'path': '/metadata/uid', 'value': 'sc-uid-1'},
-                {'op': 'add', 'path': '/spec/enableCephTools', 'value': True},
-            ]),
-        ),
-        mock.call(
-            'wait',
-            'Deployment/rook-ceph-tools',
-            n='odf-ns',
-            **{'for': 'create'}, timeout=expTO,
-        ),
-        mock.call(
-            'wait',
-            'Deployment/rook-ceph-tools',
-            n='odf-ns',
-            **{'for': 'condition=Available'}, timeout=expTO,
-        ),
+        READ_CALL,
+        PatchCall(True),
+        WaitCall('create', expTO),
+        WaitCall('condition=Available', expTO),
     ])
+    assert (cephCluster.ceph.tbInitState is False)
     assert (
         'Enabled Ceph toolbox on `StorageCluster/ocs-storagecluster`.'
         in caplog.text
     )
 
 
-def test_EnableTools_OnlyWaitsWhenEnabled(
-    monkeypatch: pytest.MonkeyPatch,
+def test_EnableToolbox_OnlyWaitsWhenEnabled(
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', True,
-    )
-    cephCluster.oc.Run.return_value = CommandResult(True)
+    cephCluster.oc.Run.side_effect = [ToolboxResult(True), DONE, DONE]
 
-    cephCluster.ceph.EnableTools()
+    cephCluster.ceph.EnableToolbox()
 
-    assert (cephCluster.ceph.storCluster is None)
-    assert ([
-        call.args[0] for call in cephCluster.oc.Run.call_args_list
-    ] == ['wait', 'wait'])
+    assert (cephCluster.oc.Run.call_args_list == ([READ_CALL] + WAIT_CALLS))
+    assert (cephCluster.ceph.tbInitState is True)
 
 
-def test_EnableTools_RaisesWhenPatchFails(
-    monkeypatch: pytest.MonkeyPatch,
+def test_EnableToolbox_PatchesTheStorageClusterOfItsOwnRead(
     cephCluster: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
+    # One read gives both the toolbox state and the patch target name: no
+    # other `StorageCluster` lookup, and no identity is cached.
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(False, 'other-storagecluster'), DONE, DONE, DONE,
+    ]
+    caplog.set_level('INFO')
+
+    cephCluster.ceph.EnableToolbox()
+
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL, PatchCall(True, 'other-storagecluster')] + WAIT_CALLS
+    ))
+    assert (cephCluster.ceph._storClustID is None)
+    assert (
+        'Enabled Ceph toolbox on `StorageCluster/other-storagecluster`.'
+        in caplog.text
     )
-    cephCluster.oc.Run.return_value = CommandResult(False)
+
+
+@pytest.mark.parametrize('liveOn', [False, True])
+@pytest.mark.parametrize('initOn', [False, True])
+def test_EnableToolbox_LaterCallsActOnLiveStateAndKeepInitialState(
+    cephCluster: SimpleNamespace,
+    initOn: bool,
+    liveOn: bool,
+) -> None:
+    cephCluster.ceph.tbInitState = initOn
+    cephCluster.oc.Run.side_effect = [ToolboxResult(liveOn), DONE, DONE, DONE]
+
+    cephCluster.ceph.EnableToolbox()
+
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL] + ([] if liveOn else [PatchCall(True)]) + WAIT_CALLS
+    ))
+    assert (cephCluster.ceph.tbInitState is initOn)
+
+
+@pytest.mark.parametrize('committed', [False, True])
+def test_EnableToolbox_RaisesWhenPatchFails(
+    cephCluster: SimpleNamespace,
+    committed: bool,
+) -> None:
+    # The initial state is recorded before the patch: the rollback restores
+    # it even when the API server committed a patch reported as failed.
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(False), CommandResult(False),
+        ToolboxResult(committed), DONE,
+    ]
 
     with pytest.raises(
         RuntimeError,
@@ -279,26 +455,26 @@ def test_EnableTools_RaisesWhenPatchFails(
             'Failed to enable Ceph toolbox on '
             '`StorageCluster/ocs-storagecluster`.'
         ),
-    ): cephCluster.ceph.EnableTools()
-    cephCluster.oc.Run.assert_called_once()
+    ): cephCluster.ceph.EnableToolbox()
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL, PatchCall(True), READ_CALL] +
+        ([PatchCall(False)] if committed else [])
+    ))
+    assert (cephCluster.ceph.tbInitState is False)
 
 
 @pytest.mark.parametrize(('waitResults', 'failedCond'), [
     ([False], 'create'),
     ([True, False], 'condition=Available'),
 ])
-def test_EnableTools_RaisesWithoutDisablingPreEnabledToolbox(
+def test_EnableToolbox_RaisesWithoutDisablingPreEnabledToolbox(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     waitResults: list[bool],
     failedCond: str,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', True,
-    )
-    cephCluster.oc.Run.side_effect = [
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableToolbox')
+    cephCluster.oc.Run.side_effect = [ToolboxResult(True)] + [
         CommandResult(success) for success in waitResults
     ]
 
@@ -308,189 +484,191 @@ def test_EnableTools_RaisesWithoutDisablingPreEnabledToolbox(
             'Ceph toolbox is not available within '
             rf'`10m` \(`{failedCond}`\).'
         ),
-    ): cephCluster.ceph.EnableTools()
-    assert (cephCluster.oc.Run.call_count == len(waitResults))
-    MUT.Ceph.DisableTools.assert_not_called()
+    ): cephCluster.ceph.EnableToolbox()
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL] + WAIT_CALLS[:len(waitResults)]
+    ))
+    MUT.Ceph.DisableToolbox.assert_not_called()
 
 
 @pytest.mark.parametrize('waitResults', [[False], [True, False]])
-@pytest.mark.parametrize('disableFails', [False, True])
-def test_EnableTools_DisablesOwnToolboxBeforeRaising(
+@pytest.mark.parametrize('disableError', [
+    None,
+    RuntimeError('patch failed'),
+    OSError('patch failed'),
+])
+def test_EnableToolbox_DisablesOwnToolboxBeforeRaising(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
     waitResults: list[bool],
-    disableFails: bool,
+    disableError: Exception | None,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
-    )
-    disableError = RuntimeError('patch failed')
-    if disableFails: MUT.Ceph.DisableTools.side_effect = disableError
-    cephCluster.oc.Run.side_effect = [CommandResult(True)] + [
+    # A failed rollback is logged; the primary error is raised.
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableToolbox')
+    MUT.Ceph.DisableToolbox.side_effect = disableError
+    cephCluster.oc.Run.side_effect = [ToolboxResult(False), DONE] + [
         CommandResult(success) for success in waitResults
     ]
 
     with pytest.raises(
         RuntimeError, match='Ceph toolbox is not available within',
-    ): cephCluster.ceph.EnableTools()
-    MUT.Ceph.DisableTools.assert_called_once_with(cephCluster.ceph)
+    ): cephCluster.ceph.EnableToolbox()
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL, PatchCall(True)] + WAIT_CALLS[:len(waitResults)]
+    ))
+    MUT.Ceph.DisableToolbox.assert_called_once_with(cephCluster.ceph)
     assert (
         ('Could not disable Ceph toolbox: patch failed' in caplog.text) is
-        disableFails
+        (disableError is not None)
     )
 
 
 @pytest.mark.parametrize('error', [KeyboardInterrupt(), OSError('E2BIG')])
 @pytest.mark.parametrize('toolsOn', [False, True])
-def test_EnableTools_RollsBackOwnToolboxWhenAWaitRaises(
+def test_EnableToolbox_RollsBackOwnToolboxWhenAWaitRaises(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     error: BaseException,
     toolsOn: bool,
 ) -> None:
     # A raise from a wait (e.g. Ctrl-C during a long wait) must still roll
-    # back a toolbox this call enabled: no enable is left recorded.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', toolsOn,
-    )
-    cephCluster.oc.Run.side_effect = (
+    # back a toolbox this call enabled.
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableToolbox')
+    cephCluster.oc.Run.side_effect = [ToolboxResult(toolsOn)] + (
         [error] if toolsOn else [CommandResult(True), error]
     )
 
-    with pytest.raises(type(error)) as raised: cephCluster.ceph.EnableTools()
+    with pytest.raises(type(error)) as raised: cephCluster.ceph.EnableToolbox()
     assert (raised.value is error)
-    if toolsOn: MUT.Ceph.DisableTools.assert_not_called()
-    else: MUT.Ceph.DisableTools.assert_called_once_with(cephCluster.ceph)
+    if toolsOn: MUT.Ceph.DisableToolbox.assert_not_called()
+    else: MUT.Ceph.DisableToolbox.assert_called_once_with(cephCluster.ceph)
 
 
 @pytest.mark.parametrize('error', [KeyboardInterrupt(), OSError('E2BIG')])
-def test_EnableTools_RollsBackWhenTheEnablePatchIsInterrupted(
+def test_EnableToolbox_RollsBackWhenTheEnablePatchIsInterrupted(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     error: BaseException,
 ) -> None:
     # The patch may have been committed by the API server before the
     # interrupt: its result is unknown, so the rollback must run.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
-    )
-    cephCluster.oc.Run.side_effect = [error]
+    Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableToolbox')
+    cephCluster.oc.Run.side_effect = [ToolboxResult(False), error]
 
-    with pytest.raises(type(error)) as raised: cephCluster.ceph.EnableTools()
+    with pytest.raises(type(error)) as raised: cephCluster.ceph.EnableToolbox()
     assert (raised.value is error)
-    cephCluster.oc.Run.assert_called_once()
-    MUT.Ceph.DisableTools.assert_called_once_with(cephCluster.ceph)
+    assert (cephCluster.oc.Run.call_args_list == [READ_CALL, PatchCall(True)])
+    MUT.Ceph.DisableToolbox.assert_called_once_with(cephCluster.ceph)
+    assert (cephCluster.ceph.tbInitState is False)
 
 
-def test_DisableTools_SkipsWhenAlreadyDisabled(
-    monkeypatch: pytest.MonkeyPatch,
-    cephCluster: SimpleNamespace,
-) -> None:
-    # E.g. a rollback after an enable patch that failed or never landed:
-    # there is nothing to undo, so no patch is sent.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
-    )
-
-    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
-
-    cephCluster.ceph.DisableTools()
-
-    cephCluster.oc.Run.assert_not_called()
-    assert (cephCluster.ceph.storCluster is None)
-
-
-def test_DisableTools_SkipsWhenNoEnableIsRecorded(
-    monkeypatch: pytest.MonkeyPatch,
-    cephCluster: SimpleNamespace,
-) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-
-    assert (cephCluster.ceph.DisableTools() is None)
-    MUT.Ceph._GetStorageCluster.assert_not_called()
-    cephCluster.oc.Run.assert_not_called()
-
-
-@pytest.mark.parametrize(('name', 'uid'), [
-    ('ocs-storagecluster', 'recreated-sc-uid'),
-    ('other-storagecluster', 'sc-uid-1'),
+@pytest.mark.parametrize(('initState', 'expInit', 'disables'), [
+    (None, False, True),
+    (False, False, True),
+    (True, True, False),
 ])
-def test_DisableTools_SkipsWhenStorageClusterWasReplaced(
-    monkeypatch: pytest.MonkeyPatch,
+def test_EnableToolbox_RollbackRestoresTheInitialState(
+    cephCluster: SimpleNamespace,
+    initState: bool | None,
+    expInit: bool,
+    disables: bool,
+) -> None:
+    # The rollback is `DisableToolbox()`: it disables the toolbox again only
+    # if it was initially disabled, and keeps the primary error.
+    cephCluster.ceph.tbInitState = initState
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(False), DONE, CommandResult(False),
+        ToolboxResult(True), DONE,
+    ]
+
+    with pytest.raises(
+        RuntimeError, match='Ceph toolbox is not available within',
+    ): cephCluster.ceph.EnableToolbox()
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL, PatchCall(True), WaitCall('create'), READ_CALL] +
+        ([PatchCall(False)] if disables else [])
+    ))
+    assert (cephCluster.ceph.tbInitState is expInit)
+
+
+@pytest.mark.parametrize('toolsOn', [False, True])
+def test_DisableToolbox_FirstCallOnlyRecordsTheInitialState(
+    cephCluster: SimpleNamespace,
+    toolsOn: bool,
+) -> None:
+    # As the first toolbox operation, the state it finds is the initial
+    # state, whatever it is: there is nothing to restore.
+    cephCluster.oc.Run.return_value = ToolboxResult(toolsOn)
+
+    cephCluster.ceph.DisableToolbox()
+
+    assert (cephCluster.oc.Run.call_args_list == [READ_CALL])
+    assert (cephCluster.ceph.tbInitState is toolsOn)
+
+
+def test_DisableToolbox_PatchesTheStorageClusterOfItsOwnRead(
     cephCluster: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
-    name: str,
-    uid: str,
 ) -> None:
-    # The cleanup must not disable the toolbox of a `StorageCluster`
-    # created after the enable, even when it reuses the name.
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (name, uid, True)
-    cephCluster.oc.Run.return_value = CommandResult(True)
+    # One read gives both the toolbox state and the patch target name: no
+    # other `StorageCluster` lookup, and no identity is cached.
+    cephCluster.ceph.tbInitState = False
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(True, 'other-storagecluster'), DONE,
+    ]
     caplog.set_level('INFO')
 
-    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
+    cephCluster.ceph.DisableToolbox()
 
-    cephCluster.ceph.DisableTools()
-
-    cephCluster.oc.Run.assert_not_called()
+    assert (cephCluster.oc.Run.call_args_list == [
+        READ_CALL, PatchCall(False, 'other-storagecluster'),
+    ])
+    assert (cephCluster.ceph._storClustID is None)
     assert (
-        'Not disabling Ceph toolbox: `StorageCluster/'
-        f'{name}` was replaced since the enable.' in caplog.text
-    )
-    assert (cephCluster.ceph.storCluster is None)
-
-
-def test_DisableTools_PatchesWhenEnabledByThisInstance(
-    monkeypatch: pytest.MonkeyPatch,
-    cephCluster: SimpleNamespace,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', True,
-    )
-    cephCluster.oc.Run.return_value = CommandResult(True)
-    caplog.set_level('INFO')
-    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
-
-    cephCluster.ceph.DisableTools()
-
-    cephCluster.oc.Run.assert_called_once_with(
-        'patch',
-        'StorageCluster/ocs-storagecluster',
-        n='odf-ns',
-        type='json',
-        p=json.dumps([
-            {'op': 'test', 'path': '/metadata/uid', 'value': 'sc-uid-1'},
-            {'op': 'add', 'path': '/spec/enableCephTools', 'value': False},
-        ]),
-    )
-    assert (
-        'Disabled Ceph toolbox on `StorageCluster/ocs-storagecluster`.'
+        'Disabled Ceph toolbox on `StorageCluster/other-storagecluster`.'
         in caplog.text
     )
-    assert (cephCluster.ceph.storCluster is None)
 
 
-def test_DisableTools_RaisesWhenPatchFails(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(('initOn', 'liveOn', 'disables'), [
+    (False, True, True),
+    (False, False, False),
+    (True, True, False),
+    (True, False, False),
+])
+def test_DisableToolbox_RestoresOnlyAnInitiallyDisabledToolbox(
+    cephCluster: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    initOn: bool,
+    liveOn: bool,
+    disables: bool,
+) -> None:
+    # It acts on its own read, never enables the toolbox, and never changes
+    # the recorded initial state.
+    cephCluster.ceph.tbInitState = initOn
+    cephCluster.oc.Run.side_effect = [ToolboxResult(liveOn), DONE]
+    caplog.set_level('INFO')
+
+    cephCluster.ceph.DisableToolbox()
+
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL] + ([PatchCall(False)] if disables else [])
+    ))
+    assert (cephCluster.ceph.tbInitState is initOn)
+    assert ((
+        'Disabled Ceph toolbox on `StorageCluster/ocs-storagecluster`.'
+        in caplog.text
+    ) is disables)
+
+
+def test_DisableToolbox_RaisesWhenPatchFails(
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', True,
-    )
-    cephCluster.oc.Run.return_value = CommandResult(False)
-    cephCluster.ceph.storCluster = ('ocs-storagecluster', 'sc-uid-1')
+    cephCluster.ceph.tbInitState = False
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(True), CommandResult(False),
+    ]
 
     with pytest.raises(
         RuntimeError,
@@ -498,12 +676,34 @@ def test_DisableTools_RaisesWhenPatchFails(
             'Failed to disable Ceph toolbox on '
             '`StorageCluster/ocs-storagecluster`.'
         ),
-    ): cephCluster.ceph.DisableTools()
+    ): cephCluster.ceph.DisableToolbox()
+    # The initial state is kept, so the cleanup can be retried.
+    assert (cephCluster.ceph.tbInitState is False)
 
-    # A failed disable keeps the enable recorded, so it can be retried.
-    assert (
-        cephCluster.ceph.storCluster == ('ocs-storagecluster', 'sc-uid-1')
-    )
+
+@pytest.mark.parametrize(('liveOn', 'disables'), [
+    (True, True),
+    (False, False),
+])
+def test_DisableToolbox_ActsOnLatestStateFromOneFreshRead(
+    cephCluster: SimpleNamespace,
+    liveOn: bool,
+    disables: bool,
+) -> None:
+    # The fixture lifecycle: each call reads the `StorageCluster` once, for
+    # both its name and the live toolbox state, so the cleanup acts on the
+    # latest state (still enabled, or disabled since).
+    cephCluster.oc.Run.side_effect = [ToolboxResult(False), DONE, DONE, DONE]
+    cephCluster.ceph.EnableToolbox()
+    cephCluster.oc.Run.side_effect = [ToolboxResult(liveOn), DONE]
+
+    cephCluster.ceph.DisableToolbox()
+
+    assert (cephCluster.oc.Run.call_args_list == (
+        [READ_CALL, PatchCall(True)] + WAIT_CALLS + [READ_CALL] +
+        ([PatchCall(False)] if disables else [])
+    ))
+    assert (cephCluster.ceph.tbInitState is False)
 
 
 @pytest.mark.parametrize(('pods', 'nodes', 'expected'), [
@@ -818,13 +1018,10 @@ def CephFS(name: str, owners: list[tuple[str, str]] | None) -> dict:
 
 
 def test_GetODFfsName_ReturnsCephFilesystemOwnedByStorageCluster(
-    monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
-    )
+    # A cached identity: no `StorageCluster` lookup.
+    cephCluster.ceph._storClustID = SC_ID
     cephCluster.oc.Run.return_value = CommandResult(True, json.dumps({
         'items': [
             CephFS('user-fs', None),
@@ -854,14 +1051,31 @@ def test_GetODFfsName_ReturnsCephFilesystemOwnedByStorageCluster(
     )
 
 
-@pytest.mark.parametrize(('result', 'owned'), [
-    (CommandResult(False, json.dumps({'items': []})), None),
-    (CommandResult(True, 'not JSON'), None),
-    (CommandResult(True, json.dumps({})), None),
-    (CommandResult(True, json.dumps({'items': [{}]})), None),
-    (CommandResult(True, json.dumps({'items': [
+@pytest.mark.parametrize('result', [
+    CommandResult(False, json.dumps({'items': []})),
+    CommandResult(True, 'not JSON'),
+    CommandResult(True, json.dumps({})),
+    # Not a list: invalid, not zero matches.
+    CommandResult(True, json.dumps({'items': {}})),
+    CommandResult(True, json.dumps({'items': [{}]})),
+    CommandResult(True, json.dumps({'items': [
         {'metadata': {'name': 'fs', 'ownerReferences': [None]}},
-    ]})), None),
+    ]})),
+])
+def test_GetODFfsName_RaisesWhenTheLookupIsInvalid(
+    cephCluster: SimpleNamespace,
+    result: CmdRes,
+) -> None:
+    cephCluster.ceph._storClustID = SC_ID
+    cephCluster.oc.Run.return_value = result
+
+    with pytest.raises(
+        RuntimeError,
+        match='Failed to get valid `CephFilesystems` in Namespace `odf-ns`.',
+    ): cephCluster.ceph.GetODFfsName()
+
+
+@pytest.mark.parametrize(('result', 'owned'), [
     (CommandResult(True, json.dumps({'items': []})), []),
     (CommandResult(True, json.dumps({'items': [
         CephFS('user-fs', None),
@@ -872,15 +1086,11 @@ def test_GetODFfsName_ReturnsCephFilesystemOwnedByStorageCluster(
     ]})), ['fs1', 'fs2']),
 ])
 def test_GetODFfsName_RaisesWithoutExactlyOneOwnedCephFilesystem(
-    monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     result: CmdRes,
-    owned: list[str] | None,
+    owned: list[str],
 ) -> None:
-    Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
-    MUT.Ceph._GetStorageCluster.return_value = (
-        'ocs-storagecluster', 'sc-uid-1', False,
-    )
+    cephCluster.ceph._storClustID = SC_ID
     cephCluster.oc.Run.return_value = result
 
     with pytest.raises(RuntimeError) as raised:
@@ -889,6 +1099,32 @@ def test_GetODFfsName_RaisesWithoutExactlyOneOwnedCephFilesystem(
         'Expected one `CephFilesystem` owned by `StorageCluster` '
         f'`ocs-storagecluster`, got: {owned}.'
     ))
+
+
+def test_GetODFfsName_ResolvesTheIdentityWithoutRecordingToolboxState(
+    cephCluster: SimpleNamespace,
+) -> None:
+    # Non-toolbox code resolves the `StorageCluster` identity lazily, from
+    # one read, without recording the initial toolbox state.
+    cephCluster.oc.Run.side_effect = [
+        ToolboxResult(False),
+        CommandResult(True, json.dumps({'items': [
+            CephFS('ocs-storagecluster-cephfilesystem', [
+                ('StorageCluster', 'ocs-storagecluster'),
+            ]),
+        ]})),
+    ]
+
+    assert (
+        cephCluster.ceph.GetODFfsName() ==
+        'ocs-storagecluster-cephfilesystem'
+    )
+    assert (cephCluster.oc.Run.call_args_list == [
+        READ_CALL,
+        mock.call('get', 'CephFilesystems', n='odf-ns', o='json'),
+    ])
+    assert (cephCluster.ceph._storClustID == SC_ID)
+    assert (cephCluster.ceph.tbInitState is None)
 
 
 def test__GetFSmaps_MapsFileSystemNamesToMDSmaps(
@@ -1085,7 +1321,7 @@ def test_Init_BindsToTheCephCluster() -> None:
 
 
 @pytest.mark.parametrize(
-    'field', ['fsName', 'active', 'standby', 'activeNode', 'stbyNode'],
+    'field', ['fsName', 'active', 'standby', 'actvNode', 'stbyNode'],
 )
 def test_Discover_ReturnsFrozenRolesOfTheODFfileSystem(
     mdsLayer: SimpleNamespace,
@@ -1102,14 +1338,14 @@ def test_Discover_ReturnsFrozenRolesOfTheODFfileSystem(
     context = MUT.MDS(ceph).Discover()
     assert isinstance(context, MUT.MDSdiscovery)
     assert (
-        {item.name for item in dataclasses.fields(context)} ==
-        {'fsName', 'active', 'standby', 'activeNode', 'stbyNode'}
+        [item.name for item in dataclasses.fields(context)] ==
+        ['fsName', 'active', 'standby', 'actvNode', 'stbyNode']
     )
     assert (context.fsName == 'fs')
     assert (context.active.name == 'fs-a')
     assert (context.standby.name == 'fs-b')
     assert (context.active.ceph is ceph)
-    assert (context.activeNode is nodes['worker-a'])
+    assert (context.actvNode is nodes['worker-a'])
     assert (context.stbyNode is nodes['worker-b'])
     assert (mdsLayer.nodeFactory.call_args_list == [
         mock.call('worker-a', oc=ceph.oc),
@@ -1307,7 +1543,7 @@ def MDSdaemon() -> SimpleNamespace:
     oc = mock.create_autospec(OCcli, instance=True)
     ceph = mock.create_autospec(MUT.Ceph, instance=True)
     ceph.oc = oc
-    ceph.namespace = 'odf-ns'
+    ceph.ns = 'odf-ns'
     return SimpleNamespace(
         daemon=MUT.MDSDaemon('fs1-b', ceph), ceph=ceph, oc=oc,
     )
@@ -1418,7 +1654,7 @@ def test_GetFDstat_ProbesMatchingProcessOnHost(
         rf'''
 function ProcStartTime () {{
     sed -e 's/.*) //' "/proc/${{1}}/stat" 2>/dev/null |
-        awk '{{print $20}}'
+    awk '{{print $20}}'
 }}
 for p in $(pgrep -x ceph-mds); do
     {{

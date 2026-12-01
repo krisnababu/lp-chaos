@@ -6,6 +6,7 @@ import re
 import shlex
 from typing import Any, Optional
 
+from libs.CustomTypes import NamedDict
 from libs.OpenShift.OCP.CLI.OC import OCcli
 from libs.OpenShift.OCP.Infra.Node import Node
 
@@ -20,7 +21,7 @@ class Ceph:
     The `ceph` commands are not run locally. They run inside a Ready Ceph
     toolbox Pod (`rook-ceph-tools`) via `oc exec`. ODF creates the toolbox Pod
     when `.spec.enableCephTools` of the `StorageCluster` is `true` (see
-    `EnableTools()`). The `MDS` attribute holds the cluster's CephFS MDS
+    `EnableToolbox()`). The `MDS` attribute holds the cluster's CephFS MDS
     layer wrapper.
     '''
 
@@ -36,62 +37,80 @@ class Ceph:
             Optional `OCcli` instance. If `None`, a default instance is created
             with `ns` pre-configured.
         '''
-        self.namespace = ns
+        self.ns = ns
         self.oc = oc or OCcli(n=ns)
         self.MDS = MDS(self)
-        # The `(name, uid)` identity of the `StorageCluster` this instance
-        # enabled the Ceph toolbox on, for `DisableTools()` and any future
-        # use; `None` while it enabled none.
-        self.storCluster: Optional[tuple[str, str]] = None
+        self.tbInitState: Optional[bool] = None
+        self._storClustID: Optional[NamedDict] = None
 
-    def _GetStorageCluster(self) -> tuple[str, str, bool]:
+    @property
+    def storClustID(self) -> NamedDict:
         '''
-        Query the `StorageCluster` via `oc get`.
+        The `StorageCluster` identity: resolved by `_GetStorClustCRD()` on
+        the first access, then cached.
 
         :return:
-            A `tuple` where:
-              - name:       The `StorageCluster` name.
-              - uid:        The `StorageCluster` UID.
-              - toolsOn:    The `.spec.enableCephTools` value.
+            A `NamedDict` where:
+              - name:   The `StorageCluster` name.
+              - uid:    The `StorageCluster` UID.
+        '''
+        if (self._storClustID is None):
+            metadata = self._GetStorClustCRD()['metadata']
+            self._storClustID = NamedDict(
+                name=metadata['name'],
+                uid=metadata['uid'],
+            )
+        return self._storClustID
+
+    def _GetStorClustCRD(self) -> dict[str, Any]:
+        '''
+        Get the live `StorageCluster` custom resource via `oc get`.
+
+        :return:                The `StorageCluster` resource.
 
         :raises RuntimeError:
-            The lookup failed, found no `StorageCluster`, or found more
-            than one.
+            The lookup failed, its result is invalid, or it found not exactly
+            one `StorageCluster`.
         '''
-        result = self.oc.Run(
-            'get',
-            'StorageClusters',
-            n=self.namespace,
-            o='json',
-        )
+        result = self.oc.Run('get', 'StorageClusters', n=self.ns, o='json')
         try:
             if not result.success: raise ValueError()
             items = json.loads(result.stdout)['items']
-            stgCluster = items[0]
-            name = stgCluster['metadata']['name']
-            uid = stgCluster['metadata'].get('uid', '')
-        except (IndexError, KeyError, TypeError, ValueError):
+            if not isinstance(items, list): raise TypeError()
+            if (len(items) != 1):
+                raise RuntimeError(
+                    f'Expected one `StorageCluster` in Namespace `{self.ns}`, '
+                    f'got: {len(items)}.'
+                )
+            metadata = items[0]['metadata']
+            if not all(
+                isinstance(metadata[key], str) and metadata[key]
+                for key in ('name', 'uid')
+            ): raise ValueError()
+        except (KeyError, TypeError, ValueError):
             raise RuntimeError(
-                f'No `StorageCluster` found in Namespace `{self.namespace}`.'
+                'Failed to get a valid `StorageCluster` in Namespace '
+                f'`{self.ns}`.'
             ) from None
-        if (len(items) != 1):
-            raise RuntimeError(
-                f'Expected one `StorageCluster` in Namespace '
-                f'`{self.namespace}`, got: {len(items)}.'
-            )
-        toolsOn = stgCluster.get('spec', {}).get('enableCephTools')
-        return (name, uid, toolsOn is True)
+        return items[0]
 
-    def _SetToolsEnabled(self, name: str, uid: str, enabled: bool) -> None:
+    @staticmethod
+    def _ToolboxIsEnabled(storCluster: dict[str, Any]) -> bool:
         '''
-        Patch `.spec.enableCephTools` of the `StorageCluster`, as a JSON
-        Patch guarded by a `test` operation on the `StorageCluster` UID: a
-        `StorageCluster` replaced under the same name after the lookup
-        fails the patch instead of being changed.
+        Get the Ceph toolbox state of a read `StorageCluster`.
 
-        :param name:        The `StorageCluster` name.
-        :param uid:         The `StorageCluster` UID.
-        :param enabled:     The new toolbox state.
+        :param storCluster:     The resource from `_GetStorClustCRD()`.
+
+        :return:                Whether its `.spec.enableCephTools` is `true`.
+        '''
+        return (storCluster.get('spec', {}).get('enableCephTools') is True)
+
+    def _SetToolbox(self, name: str, enabled: bool) -> None:
+        '''
+        Patch `.spec.enableCephTools` of the named `StorageCluster`.
+
+        :param name:            The `StorageCluster` name.
+        :param enabled:         The new toolbox state.
 
         :raises RuntimeError:   The patch failed.
         '''
@@ -99,30 +118,28 @@ class Ceph:
         if not self.oc.Run(
             'patch',
             f'StorageCluster/{name}',
-            n=self.namespace,
+            n=self.ns,
             type='json',
-            p=json.dumps([
-                {'op': 'test', 'path': '/metadata/uid', 'value': uid},
-                {
-                    'op': 'add', 'path': '/spec/enableCephTools',
-                    'value': enabled,
-                },
-            ]),
+            p=json.dumps([{
+                'op': 'add',
+                'path': '/spec/enableCephTools',
+                'value': enabled,
+            }]),
         ).success:
             raise RuntimeError(
                 f'Failed to {action} Ceph toolbox on '
                 f'`StorageCluster/{name}`.'
             )
 
-    def EnableTools(self, timeout: str = '10m') -> None:
+    def EnableToolbox(self, timeout: str = '10m') -> None:
         '''
         Enable the Ceph toolbox, if not already enabled, and wait for it to be
         available.
 
-        An enable by this call is recorded on this instance, in `storCluster`
-        as the `StorageCluster` `(name, uid)`, for `DisableTools()` to restore
-        the original state. An already-enabled toolbox is not recorded: it is
-        not this instance's to disable.
+        Each call reads the live `StorageCluster` once (a rollback reads it
+        again). The first call to `EnableToolbox()` or `DisableToolbox()`
+        records the toolbox state of that read, before any change, as
+        `tbInitState`; later calls never change it.
 
         :param timeout:
             Maximum time to wait for each of toolbox Deployment creation and
@@ -130,31 +147,29 @@ class Ceph:
 
         :raises RuntimeError:
             The `StorageCluster` lookup or patch failed, or the toolbox is not
-            available within the given time. In the latter case, a toolbox
-            enabled by this call is disabled again (best effort).
+            available within the given time. After a failure, if this call
+            found the toolbox disabled, `DisableToolbox()` restores an
+            initially disabled toolbox (best effort).
         '''
-        (name, uid, toolsOn) = self._GetStorageCluster()
+        storCluster = self._GetStorClustCRD()
+        toolsOn = self._ToolboxIsEnabled(storCluster)
+        if (self.tbInitState is None): self.tbInitState = toolsOn
         # Any exit other than success, from the enable patch or the waits,
         # including an exception or an interrupt (e.g. Ctrl-C while the
-        # patch is in flight, so its result is unknown), rolls back a toolbox
-        # this call may have enabled, so no enable is left recorded. The
-        # rollback re-reads the `StorageCluster`, so it leaves a
-        # replacement, or a flag the patch never set, untouched.
+        # patch is in flight, so its result is unknown), restores an
+        # initially disabled toolbox this call may have enabled. The rollback
+        # re-reads the `StorageCluster`, so it leaves a flag the patch never
+        # set untouched.
         try:
             if not toolsOn:
-                # Recorded before the patch: an interrupt can leave the
-                # patch result unknown, and the rollback must still cover a
-                # patch the API server committed.
-                self.storCluster = (name, uid)
-                self._SetToolsEnabled(name, uid, True)
-                logs.info(
-                    'Enabled Ceph toolbox on `StorageCluster/%s`.', name,
-                )
+                name = storCluster['metadata']['name']
+                self._SetToolbox(name, True)
+                logs.info('Enabled Ceph toolbox on `StorageCluster/%s`.', name)
             for waitCond in ('create', 'condition=Available'):
                 if not self.oc.Run(
                     'wait',
                     'Deployment/rook-ceph-tools',
-                    n=self.namespace,
+                    n=self.ns,
                     **{'for': waitCond}, timeout=timeout,
                 ).success:
                     raise RuntimeError(
@@ -163,41 +178,32 @@ class Ceph:
                     )
         except BaseException:
             if not toolsOn:
-                try: self.DisableTools()
-                except RuntimeError as error:
+                try: self.DisableToolbox()
+                except Exception as error:
                     logs.error('Could not disable Ceph toolbox: %s', error)
             raise
 
-    def DisableTools(self) -> None:
+    def DisableToolbox(self) -> None:
         '''
-        Disable the Ceph toolbox, only if this instance enabled it via
-        `EnableTools()`, and only on the same `StorageCluster`.
+        Restore an initially disabled Ceph toolbox: disable it if
+        `tbInitState` is `False` and the toolbox is enabled now. An initially
+        enabled toolbox is left alone; the toolbox is never enabled.
 
-        Nothing is done while `storCluster` is `None`, if the
-        `StorageCluster` it enabled the toolbox on was replaced since (a
-        recreated `StorageCluster` of the same name is not this call's to
-        change), or if the toolbox is already disabled. The recorded enable
-        is dropped once it is restored or proven moot; a failed disable
-        keeps it, so the cleanup can be retried.
+        Each call reads the live `StorageCluster` once. The first call to
+        `EnableToolbox()` or `DisableToolbox()` records the toolbox state of
+        that read as `tbInitState`: a first `DisableToolbox()` call only
+        records it, whatever the state, and patches nothing.
 
         :raises RuntimeError:
             The `StorageCluster` lookup or patch failed.
         '''
-        if (self.storCluster is None): return
-        (name, uid, toolsOn) = self._GetStorageCluster()
-        if ((name, uid) != self.storCluster):
-            logs.warning(
-                'Not disabling Ceph toolbox: `StorageCluster/%s` was '
-                'replaced since the enable.', name,
-            )
-            self.storCluster = None
-            return
-        if not toolsOn:
-            self.storCluster = None
-            return
-        self._SetToolsEnabled(name, uid, False)
-        self.storCluster = None
-        logs.info('Disabled Ceph toolbox on `StorageCluster/%s`.', name)
+        storCluster = self._GetStorClustCRD()
+        toolsOn = self._ToolboxIsEnabled(storCluster)
+        if (self.tbInitState is None): self.tbInitState = toolsOn
+        elif (toolsOn and (self.tbInitState is False)):
+            name = storCluster['metadata']['name']
+            self._SetToolbox(name, False)
+            logs.info('Disabled Ceph toolbox on `StorageCluster/%s`.', name)
 
     def _FindToolsPod(self, cmdTO: int = 60) -> str:
         '''
@@ -215,7 +221,7 @@ class Ceph:
         result = self.oc.Run(
             'get',
             'Pods',
-            n=self.namespace,
+            n=self.ns,
             l='app=rook-ceph-tools',
             o='json',
             spPars={'timeout': cmdTO},
@@ -286,7 +292,7 @@ class Ceph:
             'exec',
             toolsPod,
             '--', 'ceph', *args, '--format', 'json',
-            n=self.namespace,
+            n=self.ns,
             spPars={'timeout': cmdTO},
         )
         if not result.success:
@@ -349,43 +355,40 @@ class Ceph:
 
     def GetODFfsName(self) -> str:
         '''
-        Find the CephFS file system created by ODF: the `CephFilesystem`
-        resource owned by the `StorageCluster` (Rook names the Ceph file
-        system after it). The owner reference must match the
-        `StorageCluster` name and UID, so a recreated `StorageCluster` of
-        the same name does not own file systems of the old one.
+        Find the CephFS file system created by ODF: the `CephFilesystem` whose
+        owner reference matches `storClustID` (name and UID).
 
         :return:                The file system name.
 
         :raises RuntimeError:
-            The lookup failed, or not exactly one `CephFilesystem` is owned by
-            the `StorageCluster`.
+            A lookup failed or returned an invalid result, or not exactly one
+            `CephFilesystem` matched.
         '''
-        (scName, scUID, _) = self._GetStorageCluster()
-        result = self.oc.Run(
-            'get',
-            'CephFilesystems',
-            n=self.namespace,
-            o='json',
-        )
+        scID = self.storClustID
+        result = self.oc.Run('get', 'CephFilesystems', n=self.ns, o='json')
         try:
             if not result.success: raise ValueError()
+            items = json.loads(result.stdout)['items']
+            if not isinstance(items, list): raise TypeError()
             owned = [
                 cfs['metadata']['name']
-                for cfs in json.loads(result.stdout)['items']
+                for cfs in items
                 if any(
                     (ref.get('kind') == 'StorageCluster') and
-                    (ref.get('name') == scName) and
-                    (ref.get('uid') == scUID)
+                    (ref.get('name') == scID.name) and
+                    (ref.get('uid') == scID.uid)
                     for ref in cfs['metadata'].get('ownerReferences', [])
                 )
             ]
         except (AttributeError, KeyError, TypeError, ValueError):
-            owned = None
-        if not (owned and (len(owned) == 1)):
+            raise RuntimeError(
+                'Failed to get valid `CephFilesystems` in Namespace '
+                f'`{self.ns}`.'
+            ) from None
+        if (len(owned) != 1):
             raise RuntimeError(
                 'Expected one `CephFilesystem` owned by `StorageCluster` '
-                f'`{scName}`, got: {owned}.'
+                f'`{scID.name}`, got: {owned}.'
             )
         return owned[0]
 
@@ -420,8 +423,7 @@ class Ceph:
                 # key is a fallback only when it is GID-shaped.
                 if ('gid' in mds): gid = str(mds['gid'])
                 elif (
-                    (match := re.fullmatch(r'(?:gid_)?(\d+)', key))
-                    is not None
+                    (match := re.fullmatch(r'(?:gid_)?(\d+)', key)) is not None
                 ): gid = match.group(1)
                 else: raise ValueError()
                 daemons[mds['name']] = (mds['state'], gid)
@@ -491,14 +493,15 @@ class MDS:
               - fsName:     The CephFS file system name.
               - active:     The `up:active` `MDSDaemon`.
               - standby:    The `up:standby-replay` `MDSDaemon`.
-              - activeNode: The `Node` running the active MDS Pod.
+              - actvNode:   The `Node` running the active MDS Pod.
               - stbyNode:   The `Node` running the standby-replay MDS Pod.
 
-        :raises RuntimeError:   A discovery prerequisite is not met: the file
-            system does not have exactly one `up:active` and one
-            `up:standby-replay` MDS (the ODF default topology), each with a
-            `Running` Pod, or ODF owns no `CephFilesystem`, or the MDS roles,
-            daemon instances, or selected Pods changed during the discovery.
+        :raises RuntimeError:
+            A discovery prerequisite is not met: the file system does not have
+            exactly one `up:active` and one `up:standby-replay` MDS (the ODF
+            default topology), each with a `Running` Pod, or ODF owns no
+            `CephFilesystem`, or the MDS roles, daemon instances, or selected
+            Pods changed during the discovery.
         '''
         try: fsName = fsName or self.ceph.GetODFfsName()
         except RuntimeError as error:
@@ -550,7 +553,7 @@ class MDS:
             fsName=fsName,
             active=active,
             standby=standby,
-            activeNode=nodes[active.name],
+            actvNode=nodes[active.name],
             stbyNode=nodes[standby.name],
         )
 
@@ -601,7 +604,7 @@ class MDSDaemon:
         result = self.ceph.oc.Run(
             'get',
             'Pods',
-            n=self.ceph.namespace,
+            n=self.ceph.ns,
             l=f'app=rook-ceph-mds,ceph_daemon_id={self.name}',
             o='json',
         )
@@ -656,7 +659,7 @@ grep -Fqx -e {shlex.quote(f'--id={self.name}')} -e {shlex.quote(self.name)}
                 rf'''
 function ProcStartTime () {{
     sed -e 's/.*) //' "/proc/${{1}}/stat" 2>/dev/null |
-        awk '{{print $20}}'
+    awk '{{print $20}}'
 }}
 for p in $(pgrep -x ceph-mds); do
     {{
@@ -712,7 +715,7 @@ done
         result = self.ceph.oc.Run(
             'logs',
             pod,
-            n=self.ceph.namespace,
+            n=self.ceph.ns,
             c='mds',
             since=since,
             spPars={'timeout': 60},
@@ -744,5 +747,5 @@ class MDSdiscovery:
     fsName: str
     active: MDSDaemon
     standby: MDSDaemon
-    activeNode: Node
+    actvNode: Node
     stbyNode: Node
