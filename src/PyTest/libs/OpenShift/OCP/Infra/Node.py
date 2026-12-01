@@ -37,9 +37,8 @@ class Node:
         The Node's kubelet must be running. The command runs exactly once,
         without an executor retry, so it may be non-idempotent. The
         `machine-config-daemon` Pod can be briefly replaced while the MCO
-        rolls out a new machine config. Should NOT be used to execute a
-        command to stop `kubelet`, use `oc debug` instead (see
-        `TempStopKubelet()`).
+        rolls out a new machine config. Should NOT be used to execute command
+        to stop `kubelet`, use `oc debug` instead.
 
         :param cmd:     Shell command to run on the host.
         :param cmdTO:   Timeout (in sec.) for the command (default: `60`).

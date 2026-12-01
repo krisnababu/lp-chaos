@@ -7,26 +7,18 @@ toolbox enabled, to a test.
 from collections.abc import Callable, Generator
 import dataclasses
 import logging
-import os
 import sys
 from typing import Any, Union
 
 import pytest
 
+from fixtures.libs.CommonModel import LPQE__DEF__FXT_CFG
 from libs.CustomTypes import NamedDict
 from libs.OpenShift.LP.ODF.Ceph import Ceph
 
 
 logs = logging.getLogger()
-_DEF__FXT_CFG = NamedDict(
-    kCfg=(
-        os.environ.get('KUBECONFIG') or
-        os.path.expanduser('~/.kube/config')
-    ),
-    # The `--kubeconfig` option will be overridden by the above `.kCfg`.
-    cliCfg=NamedDict(
-        ocCfg={},
-    ),
+_DEF__FXT_CFG = LPQE__DEF__FXT_CFG | NamedDict(
     ns='openshift-storage',
     fxtInf=NamedDict(
         cephCfg=NamedDict(
@@ -65,7 +57,7 @@ def FxtODF(
     Provide the ODF `Ceph` cluster wrapper and test parameters to a test.
 
     This is the complete Fixture Configuration reference (see
-    `docs/guide--odf.md` for concise usage).
+    `docs/guide--ODF.md` for concise usage).
     Configure via indirect parametrize with `dict` and nested `NamedDict`:
         @pytest.mark.parametrize(
             'fxtODF,',
@@ -102,10 +94,8 @@ def FxtODF(
     Ceph health. A setup failure is reported as a test error.
     Setup does not query the CephFS MDS topology; MDS discovery is lazy, via
     the yielded `storClusters[0].MDS.Discover()`.
-    Teardown disables the Ceph toolbox only if setup enabled it, and only on
-    the same `StorageCluster`: a recreated `StorageCluster` of the same name
-    is not touched. The fixture does not restore any other cluster state
-    changed by the test.
+    Teardown disables the Ceph toolbox only if it was disabled before setup.
+    The fixture does not restore any other cluster state changed by the test.
     The fixture assumes exclusive use of the CUT's `StorageCluster`: the
     toolbox lifecycle is not coordinated between concurrent fixture runs.
 
@@ -126,10 +116,6 @@ def FxtODF(
             the Ceph health (`ceph.GetHealth()`), the CephFS MDS layer
             (`ceph.MDS`, e.g. `ceph.MDS.Discover()` and
             `ceph.MDS.MarkFail()`), and the other Ceph operations.
-
-    :raises RuntimeError:
-        The Ceph toolbox is not available, or Ceph is not `HEALTH_OK` while
-        `fxtInf.cephCfg.chkHealth` is set.
     '''
     fxtCfg = _DEF__FXT_CFG | NamedDict(**getattr(request, 'param', {}))
     cephCfg = fxtCfg.fxtInf.cephCfg
@@ -139,7 +125,7 @@ def FxtODF(
     )
     ceph = Ceph(fxtCfg.ns, oc=oc)
     try:
-        ceph.EnableTools(timeout=cephCfg.timeout.toolsReady)
+        ceph.EnableToolbox(timeout=cephCfg.timeout.toolsReady)
         if cephCfg.chkHealth:
             (status, checks) = ceph.GetHealth()
             if (status != 'HEALTH_OK'):
@@ -155,7 +141,7 @@ def FxtODF(
         )
     finally:
         primExc = sys.exc_info()[1]
-        try: ceph.DisableTools()
+        try: ceph.DisableToolbox()
         except Exception as error:
             logs.error('Could not disable Ceph toolbox: %s', error)
             if (primExc is None): raise

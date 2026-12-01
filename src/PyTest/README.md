@@ -4,11 +4,11 @@
   - Use Python 3.11 and authenticated `oc` access to a disposable Cluster Under Test (CUT).
   - Align CLI context and runner kubeconfig with the same CUT. `kCfg` defaults to `KUBECONFIG` or `~/.kube/config`; shared CLI factories use their configured
     CLI context.
-  - For the ODF fixtures, use a CUT with ODF Internal mode installed and cluster-admin access.
   - Read the `## Prerequisites` sections of all fixture guides (`docs/guide--*.md`):
       - [`guide--VM.md`](docs/guide--VM.md#prerequisites)
       - [`guide--Krkn.md`](docs/guide--Krkn.md#prerequisites)
       - [`guide--BenchmarkRunner.md`](docs/guide--BenchmarkRunner.md#prerequisites)
+      - [`guide--ODF.md`](docs/guide--ODF.md#prerequisites)
 
 
 ## Setup
@@ -54,7 +54,7 @@ def test_GuestCommand(fxtVM: FxtObjVM) -> None:
 ```
 
 Configure image and credentials first. See [direct VMs and custom templates](docs/guide--VM.md), [benchmark-runner](docs/guide--BenchmarkRunner.md),
-[Krkn Hub](docs/guide--Krkn.md), and [ODF Ceph](docs/guide--odf.md).
+[Krkn Hub](docs/guide--Krkn.md), and [ODF Ceph](docs/guide--ODF.md).
 
 
 ## Best Practices
@@ -66,6 +66,7 @@ Configure image and credentials first. See [direct VMs and custom templates](doc
       - [`guide--VM.md`](docs/guide--VM.md#best-practices)
       - [`guide--Krkn.md`](docs/guide--Krkn.md#best-practices)
       - [`guide--BenchmarkRunner.md`](docs/guide--BenchmarkRunner.md#best-practices)
+      - [`guide--ODF.md`](docs/guide--ODF.md#best-practices)
 
 
 ## NamedDict Merge API Reference
@@ -235,7 +236,7 @@ Use these Fixtures to provision VMs, communicate with their guests, and inject c
 | `fxtVM`       | Create VMs from a supplied or bundled YAML/Jinja template, with guest communication support.  | Per module    |
 | `fxtVMbyBR`   | Deploy VM workloads at scale through benchmark-runner's separate worker process.              | Per module    |
 | `fxtKrkn`     | Inject chaos into the CUT by running a Krkn Hub scenario.                                     | Per test      |
-| `fxtODF`      | Provide the ODF back-end storage cluster wrappers (`storClusters`, currently one `Ceph`), with the Ceph toolbox enabled and the Ceph health checked (`storClusters[0].GetHealth()`, `storClusters[0].MDS.Discover()`). | Per test |
+| `fxtODF`      | Access back-end storage via ODF.                                                              | Per test      |
 
 Both VM Fixtures return `vmList` and `vmCreate(...)` for additional batches. Setup waits for provisioning and, by default, VM startup/Ready; it is not a
 fire-and-forget background API. `vm.ssh` connects lazily when first used and supports guest commands, PowerShell, and file transfer. Ready does not prove guest
