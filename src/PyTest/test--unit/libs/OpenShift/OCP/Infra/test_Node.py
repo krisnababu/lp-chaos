@@ -179,11 +179,6 @@ def test_TempStopKubelet_ArmsUnitThenWaitsForNotReadyWhenReady(
         True, '',
         'Starting pod/worker-a-debug-abc12 ... container never started',
     ),
-    CommandResult(
-        False, '',
-        'Starting pod/worker-a-debug-abc12 ... Running as unit: '
-        'run-r123.service',
-    ),
 ])
 def test_TempStopKubelet_FailsWhenStopCommandNeverRan(
     workerNode: SimpleNamespace,
@@ -191,10 +186,10 @@ def test_TempStopKubelet_FailsWhenStopCommandNeverRan(
     debugResult: CmdRes,
 ) -> None:
     # The `Starting pod/` banner is printed before the debug container
-    # starts, and the unit marker proves the transient unit was created:
-    # without both markers and a successful exit, the stop command never
-    # provably ran — even when both markers are present but the command
-    # itself failed.
+    # even starts: without it the debug Pod was never created and the
+    # command never ran. On a clean exit, whose output is complete, a
+    # missing unit marker means the transient unit was not created.
+    # Either way there is no stop to wait for.
     workerNode.oc.Run.side_effect = [
         CommandResult(
             True,
@@ -211,16 +206,24 @@ def test_TempStopKubelet_FailsWhenStopCommandNeverRan(
     assert ('Stopped kubelet' not in caplog.text)
 
 
+@pytest.mark.parametrize(('waitSuccess', 'transitionAfter', 'expected'), [
+    (True, '2026-11-24T10:00:00Z\n', True),
+    (False, '2026-11-24T10:05:00Z\n', True),
+    (False, '2026-11-24T10:00:00Z\n', False),
+])
 @pytest.mark.parametrize('exitStat', [-2, -3])
-def test_TempStopKubelet_ReturnsFalseWhenStopIsUnconfirmed(
+def test_TempStopKubelet_WaitDecidesWhenTheDebugOutputIsLost(
     workerNode: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
     exitStat: int,
+    waitSuccess: bool,
+    transitionAfter: str,
+    expected: bool,
 ) -> None:
-    # The output of an abnormally terminated `oc debug` is discarded:
-    # without the unit marker there is no proof the transient unit was
-    # created, so a confirmed stop is not reported even if the Node goes
-    # `NotReady` for an unrelated reason.
+    # The output of an abnormally terminated `oc debug` is discarded, so
+    # the stop stays unconfirmed from the command; the Node condition wait
+    # decides, with its changed-transition fallback.
+    caplog.set_level('INFO')
     workerNode.oc.Run.side_effect = [
         CommandResult(
             True,
@@ -230,17 +233,79 @@ def test_TempStopKubelet_ReturnsFalseWhenStopIsUnconfirmed(
             '', "Command '['oc']' timed out after 90 seconds",
             exitStat, False,
         ),
-        CommandResult(True),
+        CommandResult(waitSuccess),
+        CommandResult(True, transitionAfter),
     ]
 
-    assert (workerNode.node.TempStopKubelet(40) is False)
-    assert (len(workerNode.oc.Run.call_args_list) == 2)
+    assert (workerNode.node.TempStopKubelet(40) is expected)
+    assert (
+        len(workerNode.oc.Run.call_args_list) == (3 if waitSuccess else 4)
+    )
     assert (
         'Stop command result on Node `worker-a` is unconfirmed: the '
-        '`oc debug` output was lost. The kubelet may be stopped; if the '
-        'unit was armed, it restarts after 40 min.' in caplog.text
+        '`oc debug` output was lost. The Node condition wait decides; if '
+        'the unit was armed, the kubelet restarts after 40 min.'
+        in caplog.text
     )
-    assert ('Stopped kubelet' not in caplog.text)
+    assert (
+        ('Stopped kubelet on Node `worker-a` for 40 min.' in caplog.text) is
+        expected
+    )
+
+
+@pytest.mark.parametrize('debugResult', [
+    CommandResult(
+        False, 'Starting pod/worker-a-debug-abc12 ...',
+        'Error from server: ... connection refused',
+    ),
+    CommandResult(
+        False, '',
+        'Starting pod/worker-a-debug-abc12 ... Running as unit: '
+        'run-r123.service',
+    ),
+])
+@pytest.mark.parametrize(('waitSuccess', 'transitionAfter', 'expected'), [
+    (True, '2026-11-24T10:00:00Z\n', True),
+    (False, '2026-11-24T10:05:00Z\n', True),
+    (False, '2026-11-24T10:00:00Z\n', False),
+])
+def test_TempStopKubelet_WaitDecidesWhenTheDebugSessionEndsWithAnError(
+    workerNode: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    debugResult: CmdRes,
+    waitSuccess: bool,
+    transitionAfter: str,
+    expected: bool,
+) -> None:
+    # The debug Pod was created, but its session did not end cleanly: when
+    # the kubelet stops before `oc` finishes streaming the debug Pod logs,
+    # `oc` exits non-zero, with or without the unit marker in the partial
+    # output — the OCP 5.0 live behavior. The exit code is not trustworthy
+    # then; the Node condition wait decides, with its changed-transition
+    # fallback.
+    caplog.set_level('INFO')
+    workerNode.oc.Run.side_effect = [
+        CommandResult(
+            True,
+            '{"lastTransitionTime":"2026-11-24T10:00:00Z","status":"True"}',
+        ),
+        debugResult,
+        CommandResult(waitSuccess),
+        CommandResult(True, transitionAfter),
+    ]
+
+    assert (workerNode.node.TempStopKubelet(40) is expected)
+    assert (
+        len(workerNode.oc.Run.call_args_list) == (3 if waitSuccess else 4)
+    )
+    assert (
+        'Stop command on Node `worker-a` exited with an error; the Node '
+        'condition wait decides.' in caplog.text
+    )
+    assert (
+        ('Stopped kubelet on Node `worker-a` for 40 min.' in caplog.text) is
+        expected
+    )
 
 
 @pytest.mark.parametrize(('waitSuccess', 'transitionAfter', 'expected'), [

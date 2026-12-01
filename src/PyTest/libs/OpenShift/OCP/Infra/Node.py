@@ -86,7 +86,11 @@ class Node:
         debug`, not `Node.RunOnHost()`, which needs the Node's kubelet
         running, and it runs on the host: the restart happens even though
         the Node is unreachable through `oc` meanwhile. The stop is
-        confirmed from the command's exit and output only.
+        confirmed from the Node's readiness, not from the `oc debug` exit
+        code: the kubelet stopping breaks `oc`'s log stream of the debug
+        Pod, which can fail the command with partial output even though
+        the stop succeeded, so the command's output is only used to prove
+        it was dispatched.
 
         :param downMin:
             Minutes the kubelet stays stopped.
@@ -130,16 +134,18 @@ class Node:
         # immediately: the unit stops the kubelet on its own, concurrent
         # with the debug session ending — the session completing first is
         # neither guaranteed nor needed, and the debug Pod is removed only
-        # once the Node is `Ready` again. The stop is confirmed best-effort,
-        # from the command's own output: `oc` prints `Starting pod/` once
-        # the debug Pod is created, and `systemd-run` prints `Running as
+        # once the Node is `Ready` again. The stop is confirmed from the
+        # Node's readiness below, never from the command's exit code: the
+        # kubelet stopping breaks `oc`'s log stream of the debug Pod, so
+        # `oc debug` can exit non-zero with partial output even though the
+        # stop succeeded. The command's own output is used only to prove
+        # the command was dispatched: `oc` prints `Starting pod/` once the
+        # debug Pod is created, and `systemd-run` prints `Running as
         # unit:` once the unit starts (`Running timer as unit:` on systemd
-        # before v239), so both markers plus a successful exit prove the
-        # unit was created. The output of an abnormally terminated process
-        # (a subprocess exception, such as the 90 sec. timeout) is
-        # discarded by `CmdExec.Run`: without the markers the stop stays
-        # unconfirmed. The command is not idempotent: exactly one attempt
-        # is enforced with `tryMax=1`.
+        # before v239). The output of an abnormally terminated process (a
+        # subprocess exception, such as the 90 sec. timeout) is discarded
+        # by `CmdExec.Run`. The command is not idempotent: exactly one
+        # attempt is enforced with `tryMax=1`.
         debug = self.oc.Run(
             'debug',
             f'Node/{self.name}',
@@ -160,27 +166,44 @@ systemd-run sh -c '
             ('Running timer as unit:' in debugOut)
         )
         if (debug.exitStat < 0):
-            # Deliberate trade-off: the unit may have been created (stop
-            # and restart scheduled) with only its output lost, e.g. when
-            # `oc debug` outlives the 90 sec. timeout. Without proof of the
-            # armed unit the stop is not confirmed; if the unit was created,
-            # it still stops and restarts the kubelet.
+            # The output of the abnormally terminated process is discarded
+            # by `CmdExec.Run`: the unit may have been created (stop and
+            # restart scheduled) with only its output lost, e.g. when
+            # `oc debug` outlives the 90 sec. timeout. The stop stays
+            # unconfirmed from the command; the Node condition wait below
+            # decides.
             logs.warning(
                 'Stop command result on Node `%s` is unconfirmed: the '
-                '`oc debug` output was lost. The kubelet may be stopped; '
-                'if the unit was armed, it restarts after %d min.',
+                '`oc debug` output was lost. The Node condition wait '
+                'decides; if the unit was armed, the kubelet restarts '
+                'after %d min.',
                 self.name, downMin,
             )
-            return False
-        if (
-            (not debug.success) or
+        elif (
             ('Starting pod/' not in debugOut) or
-            (not unitArmed)
+            (debug.success and (not unitArmed))
         ):
+            # `oc` prints `Starting pod/` before the debug container even
+            # starts: without it the debug Pod was never created and the
+            # command never ran. On an otherwise clean exit, whose output
+            # is complete, a missing `Running as unit:` marker means the
+            # unit was not created. Either way there is no stop to wait
+            # for.
             logs.warning(
                 'Could not run the stop command on Node `%s`.', self.name,
             )
             return False
+        elif (not debug.success):
+            # The debug Pod was created, but its session did not end
+            # cleanly: when the kubelet stops before `oc` finishes
+            # streaming the debug Pod logs, `oc` exits non-zero and the
+            # unit marker can be lost with the partial output, even though
+            # the stop succeeded. The exit code is not trustworthy then;
+            # the Node condition wait below decides.
+            logs.warning(
+                'Stop command on Node `%s` exited with an error; the Node '
+                'condition wait decides.', self.name,
+            )
         if not self.oc.Run(
             'wait',
             f'Node/{self.name}',
