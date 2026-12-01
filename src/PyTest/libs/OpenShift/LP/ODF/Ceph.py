@@ -39,6 +39,9 @@ class Ceph:
         self.namespace = ns
         self.oc = oc or OCcli(n=ns)
         self.MDS = MDS(self)
+        # The `(name, uid)` of the `StorageCluster` this instance enabled the
+        # Ceph toolbox on, for `DisableTools()`; `None` while it enabled none.
+        self._toolsOwner: Optional[tuple[str, str]] = None
 
     def _GetStorageCluster(self) -> tuple[str, str, bool]:
         '''
@@ -56,7 +59,7 @@ class Ceph:
         '''
         result = self.oc.Run(
             'get',
-            'StorageCluster',
+            'StorageClusters',
             n=self.namespace,
             o='json',
         )
@@ -110,21 +113,19 @@ class Ceph:
                 f'`StorageCluster/{name}`.'
             )
 
-    def EnableTools(self, timeout: str = '10m') -> Optional[tuple[str, str]]:
+    def EnableTools(self, timeout: str = '10m') -> None:
         '''
         Enable the Ceph toolbox, if not already enabled, and wait for it to be
         available.
 
+        An enable by this call is recorded on this instance, as the
+        `StorageCluster` `(name, uid)`, for `DisableTools()` to restore the
+        original state. An already-enabled toolbox is not recorded: it is not
+        this instance's to disable.
+
         :param timeout:
             Maximum time to wait for each of toolbox Deployment creation and
             availability (default: `10m`).
-
-        :return:
-            The `(name, uid)` of the `StorageCluster` the toolbox was enabled
-            on, or `None` if it was already enabled. Pass it to
-            `DisableTools()` to restore the original state: the disable is
-            skipped if that `StorageCluster` was replaced meanwhile, so
-            cleanup cannot touch a cluster this call did not change.
 
         :raises RuntimeError:
             The `StorageCluster` lookup or patch failed, or the toolbox is not
@@ -135,11 +136,15 @@ class Ceph:
         # Any exit other than success, from the enable patch or the waits,
         # including an exception or an interrupt (e.g. Ctrl-C while the
         # patch is in flight, so its result is unknown), rolls back a toolbox
-        # this call may have enabled: the caller gets no owner to clean up.
-        # The rollback re-reads the `StorageCluster`, so it leaves a
+        # this call may have enabled, so no enable is left recorded. The
+        # rollback re-reads the `StorageCluster`, so it leaves a
         # replacement, or a flag the patch never set, untouched.
         try:
             if not toolsOn:
+                # Recorded before the patch: an interrupt can leave the
+                # patch result unknown, and the rollback must still cover a
+                # patch the API server committed.
+                self._toolsOwner = (name, uid)
                 self._SetToolsEnabled(name, uid, True)
                 logs.info(
                     'Enabled Ceph toolbox on `StorageCluster/%s`.', name,
@@ -157,36 +162,40 @@ class Ceph:
                     )
         except BaseException:
             if not toolsOn:
-                try: self.DisableTools((name, uid))
+                try: self.DisableTools()
                 except RuntimeError as error:
                     logs.error('Could not disable Ceph toolbox: %s', error)
             raise
-        return None if toolsOn else (name, uid)
 
-    def DisableTools(self, owner: Optional[tuple[str, str]]) -> None:
+    def DisableTools(self) -> None:
         '''
-        Disable the Ceph toolbox, only if it was enabled by `EnableTools()`,
-        and only on the same `StorageCluster`.
+        Disable the Ceph toolbox, only if this instance enabled it via
+        `EnableTools()`, and only on the same `StorageCluster`.
 
-        :param owner:
-            The `EnableTools()` result. Nothing is done if it is `None`, if
-            the `StorageCluster` it names was replaced since (a recreated
-            `StorageCluster` of the same name is not this call's to change),
-            or if the toolbox is already disabled.
+        Nothing is done while this instance has no enable recorded, if the
+        `StorageCluster` it enabled the toolbox on was replaced since (a
+        recreated `StorageCluster` of the same name is not this call's to
+        change), or if the toolbox is already disabled. The recorded enable
+        is dropped once it is restored or proven moot; a failed disable
+        keeps it, so the cleanup can be retried.
 
         :raises RuntimeError:
             The `StorageCluster` lookup or patch failed.
         '''
-        if (owner is None): return
+        if (self._toolsOwner is None): return
         (name, uid, toolsOn) = self._GetStorageCluster()
-        if ((name, uid) != owner):
+        if ((name, uid) != self._toolsOwner):
             logs.warning(
                 'Not disabling Ceph toolbox: `StorageCluster/%s` was '
                 'replaced since the enable.', name,
             )
+            self._toolsOwner = None
             return
-        if not toolsOn: return
+        if not toolsOn:
+            self._toolsOwner = None
+            return
         self._SetToolsEnabled(name, uid, False)
+        self._toolsOwner = None
         logs.info('Disabled Ceph toolbox on `StorageCluster/%s`.', name)
 
     def _FindToolsPod(self, cmdTO: int = 60) -> str:
@@ -204,7 +213,7 @@ class Ceph:
         '''
         result = self.oc.Run(
             'get',
-            'Pod',
+            'Pods',
             n=self.namespace,
             l='app=rook-ceph-tools',
             o='json',
@@ -225,7 +234,7 @@ class Ceph:
         if not candidates: return ''
         nodes = self.oc.Run(
             'get',
-            'Node',
+            'Nodes',
             o='json',
             spPars={'timeout': cmdTO},
         )
@@ -354,7 +363,7 @@ class Ceph:
         (scName, scUID, _) = self._GetStorageCluster()
         result = self.oc.Run(
             'get',
-            'CephFilesystem',
+            'CephFilesystems',
             n=self.namespace,
             o='json',
         )
@@ -590,7 +599,7 @@ class MDSDaemon:
         '''
         result = self.ceph.oc.Run(
             'get',
-            'Pod',
+            'Pods',
             n=self.ceph.namespace,
             l=f'app=rook-ceph-mds,ceph_daemon_id={self.name}',
             o='json',

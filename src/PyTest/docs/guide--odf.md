@@ -65,7 +65,7 @@ by Kubernetes after the Node is `Ready` again.
 
 `fxtODF` teardown disables the Ceph toolbox only if its setup enabled it, and only on the same `StorageCluster`: a recreated `StorageCluster` of
 the same name is not touched. Check that afterwards, outside the test, e.g.
-`oc get StorageCluster -n openshift-storage -o jsonpath='{.items[0].spec.enableCephTools}'`: an assertion in the test body runs before teardown.
+`oc get StorageClusters -n openshift-storage -o jsonpath='{.items[0].spec.enableCephTools}'`: an assertion in the test body runs before teardown.
 `Discover()` changes nothing, so it has no teardown. The fixture does not restore cluster state changed by the test.
 
 Kubelet stops and MDS failovers disrupt the whole storage cluster. Use a disposable CUT only, and use one `StorageCluster` exclusively per run:

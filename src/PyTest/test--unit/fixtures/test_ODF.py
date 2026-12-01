@@ -46,7 +46,6 @@ def TestBoundaries(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     cephFactory = mock.Mock()
     ceph = cephFactory.return_value
-    ceph.EnableTools.return_value = ('synthetic-sc', 'synthetic-uid')
     ceph.GetHealth.return_value = ('HEALTH_OK', set())
     sysModule = SimpleNamespace(
         exc_info=mock.Mock(return_value=(None, None, None)),
@@ -150,9 +149,7 @@ def test_FxtODF_YieldsFrozenObjectAndRestoresToolbox(
         assert (getattr(context, field) is original)
         with pytest.raises(StopIteration):
             next(generator)
-        testBoundaries.ceph.DisableTools.assert_called_once_with(
-            ('synthetic-sc', 'synthetic-uid'),
-        )
+        testBoundaries.ceph.DisableTools.assert_called_once_with()
         testBoundaries.logs.info.assert_called_once_with(
             'The `fxtODF` fixture teardown complete.',
         )
@@ -215,12 +212,9 @@ def test_FxtODF_SkipsHealthCheckWhenDisabled(
         generator.close()
 
 
-@pytest.mark.parametrize('toolsOwner', [None, ('synthetic-sc', 'synthetic-uid')])
 def test_FxtODF_RaisesWhenUnhealthyAndRestoresToolbox(
     testBoundaries: SimpleNamespace,
-    toolsOwner: object,
 ) -> None:
-    testBoundaries.ceph.EnableTools.return_value = toolsOwner
     testBoundaries.ceph.GetHealth.return_value = (
         'HEALTH_WARN', {'MDS_SLOW_METADATA_IO', 'FS_DEGRADED'},
     )
@@ -237,7 +231,7 @@ def test_FxtODF_RaisesWhenUnhealthyAndRestoresToolbox(
             r"\['FS_DEGRADED', 'MDS_SLOW_METADATA_IO'\]."
         ),
     ): next(generator)
-    testBoundaries.ceph.DisableTools.assert_called_once_with(toolsOwner)
+    testBoundaries.ceph.DisableTools.assert_called_once_with()
 
 
 def test_FxtODF_RaisesWhenToolboxUnavailable(
@@ -253,7 +247,7 @@ def test_FxtODF_RaisesWhenToolboxUnavailable(
     with pytest.raises(RuntimeError) as raised: next(generator)
     assert (raised.value is error)
     testBoundaries.ceph.GetHealth.assert_not_called()
-    testBoundaries.ceph.DisableTools.assert_called_once_with(None)
+    testBoundaries.ceph.DisableTools.assert_called_once_with()
 
 
 def test_FxtODF_RaisesTeardownErrorWithoutPrimaryException(

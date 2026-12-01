@@ -60,7 +60,7 @@ def test_RunOnHost_ExecsThroughMachineConfigDaemon(
     assert (workerNode.oc.Run.call_args_list == [
         mock.call(
             'get',
-            'Pod',
+            'Pods',
             n='openshift-machine-config-operator',
             l='k8s-app=machine-config-daemon',
             field_selector='spec.nodeName=worker-a',
@@ -153,9 +153,10 @@ def test_TempStopKubelet_ArmsUnitThenWaitsForNotReadyWhenReady(
             '--', 'chroot', '/host', 'sh', '-c',
             (
                 "systemd-run sh -c '\n"
-                'systemctl stop kubelet &&\n'
-                'sleep 40min &&\n'
-                "systemctl start kubelet'"
+                '    systemctl stop kubelet &&\n'
+                '    sleep 40m &&\n'
+                '    systemctl start kubelet\n'
+                "'"
             ),
             tryMax=1,
             spPars={'timeout': 90},

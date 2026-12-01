@@ -109,7 +109,7 @@ def test__GetStorageCluster_ReturnsNameAndToolsState(
     )
     cephCluster.oc.Run.assert_called_once_with(
         'get',
-        'StorageCluster',
+        'StorageClusters',
         n='odf-ns',
         o='json',
     )
@@ -208,12 +208,12 @@ def test_EnableTools_PatchesThenWaitsWhenDisabled(
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
     caplog.set_level('INFO')
-    result = (
-        cephCluster.ceph.EnableTools() if (timeout is None)
-        else cephCluster.ceph.EnableTools(timeout=timeout)
-    )
+    if (timeout is None): cephCluster.ceph.EnableTools()
+    else: cephCluster.ceph.EnableTools(timeout=timeout)
 
-    assert (result == ('ocs-storagecluster', 'sc-uid-1'))
+    assert (
+        cephCluster.ceph._toolsOwner == ('ocs-storagecluster', 'sc-uid-1')
+    )
     expTO = '10m' if (timeout is None) else timeout
     assert (cephCluster.oc.Run.call_args_list == [
         mock.call(
@@ -255,7 +255,9 @@ def test_EnableTools_OnlyWaitsWhenEnabled(
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
 
-    assert (cephCluster.ceph.EnableTools() is None)
+    cephCluster.ceph.EnableTools()
+
+    assert (cephCluster.ceph._toolsOwner is None)
     assert ([
         call.args[0] for call in cephCluster.oc.Run.call_args_list
     ] == ['wait', 'wait'])
@@ -334,9 +336,7 @@ def test_EnableTools_DisablesOwnToolboxBeforeRaising(
     with pytest.raises(
         RuntimeError, match='Ceph toolbox is not available within',
     ): cephCluster.ceph.EnableTools()
-    MUT.Ceph.DisableTools.assert_called_once_with(
-        cephCluster.ceph, ('ocs-storagecluster', 'sc-uid-1'),
-    )
+    MUT.Ceph.DisableTools.assert_called_once_with(cephCluster.ceph)
     assert (
         ('Could not disable Ceph toolbox: patch failed' in caplog.text) is
         disableFails
@@ -352,7 +352,7 @@ def test_EnableTools_RollsBackOwnToolboxWhenAWaitRaises(
     toolsOn: bool,
 ) -> None:
     # A raise from a wait (e.g. Ctrl-C during a long wait) must still roll
-    # back a toolbox this call enabled: the caller never gets an owner.
+    # back a toolbox this call enabled: no enable is left recorded.
     Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
     Utils.AutoPatch(monkeypatch, MUT.Ceph, 'DisableTools')
     MUT.Ceph._GetStorageCluster.return_value = (
@@ -365,10 +365,7 @@ def test_EnableTools_RollsBackOwnToolboxWhenAWaitRaises(
     with pytest.raises(type(error)) as raised: cephCluster.ceph.EnableTools()
     assert (raised.value is error)
     if toolsOn: MUT.Ceph.DisableTools.assert_not_called()
-    else:
-        MUT.Ceph.DisableTools.assert_called_once_with(
-            cephCluster.ceph, ('ocs-storagecluster', 'sc-uid-1'),
-        )
+    else: MUT.Ceph.DisableTools.assert_called_once_with(cephCluster.ceph)
 
 
 @pytest.mark.parametrize('error', [KeyboardInterrupt(), OSError('E2BIG')])
@@ -389,9 +386,7 @@ def test_EnableTools_RollsBackWhenTheEnablePatchIsInterrupted(
     with pytest.raises(type(error)) as raised: cephCluster.ceph.EnableTools()
     assert (raised.value is error)
     cephCluster.oc.Run.assert_called_once()
-    MUT.Ceph.DisableTools.assert_called_once_with(
-        cephCluster.ceph, ('ocs-storagecluster', 'sc-uid-1'),
-    )
+    MUT.Ceph.DisableTools.assert_called_once_with(cephCluster.ceph)
 
 
 def test_DisableTools_SkipsWhenAlreadyDisabled(
@@ -405,18 +400,21 @@ def test_DisableTools_SkipsWhenAlreadyDisabled(
         'ocs-storagecluster', 'sc-uid-1', False,
     )
 
-    cephCluster.ceph.DisableTools(('ocs-storagecluster', 'sc-uid-1'))
+    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+
+    cephCluster.ceph.DisableTools()
 
     cephCluster.oc.Run.assert_not_called()
+    assert (cephCluster.ceph._toolsOwner is None)
 
 
-def test_DisableTools_SkipsWhenNotEnabledByCaller(
+def test_DisableTools_SkipsWhenNoEnableIsRecorded(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
 ) -> None:
     Utils.AutoPatch(monkeypatch, MUT.Ceph, '_GetStorageCluster')
 
-    assert (cephCluster.ceph.DisableTools(None) is None)
+    assert (cephCluster.ceph.DisableTools() is None)
     MUT.Ceph._GetStorageCluster.assert_not_called()
     cephCluster.oc.Run.assert_not_called()
 
@@ -439,16 +437,19 @@ def test_DisableTools_SkipsWhenStorageClusterWasReplaced(
     cephCluster.oc.Run.return_value = CommandResult(True)
     caplog.set_level('INFO')
 
-    cephCluster.ceph.DisableTools(('ocs-storagecluster', 'sc-uid-1'))
+    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+
+    cephCluster.ceph.DisableTools()
 
     cephCluster.oc.Run.assert_not_called()
     assert (
         'Not disabling Ceph toolbox: `StorageCluster/'
         f'{name}` was replaced since the enable.' in caplog.text
     )
+    assert (cephCluster.ceph._toolsOwner is None)
 
 
-def test_DisableTools_PatchesWhenEnabledByCaller(
+def test_DisableTools_PatchesWhenEnabledByThisInstance(
     monkeypatch: pytest.MonkeyPatch,
     cephCluster: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
@@ -459,7 +460,9 @@ def test_DisableTools_PatchesWhenEnabledByCaller(
     )
     cephCluster.oc.Run.return_value = CommandResult(True)
     caplog.set_level('INFO')
-    cephCluster.ceph.DisableTools(('ocs-storagecluster', 'sc-uid-1'))
+    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
+
+    cephCluster.ceph.DisableTools()
 
     cephCluster.oc.Run.assert_called_once_with(
         'patch',
@@ -475,6 +478,7 @@ def test_DisableTools_PatchesWhenEnabledByCaller(
         'Disabled Ceph toolbox on `StorageCluster/ocs-storagecluster`.'
         in caplog.text
     )
+    assert (cephCluster.ceph._toolsOwner is None)
 
 
 def test_DisableTools_RaisesWhenPatchFails(
@@ -486,6 +490,7 @@ def test_DisableTools_RaisesWhenPatchFails(
         'ocs-storagecluster', 'sc-uid-1', True,
     )
     cephCluster.oc.Run.return_value = CommandResult(False)
+    cephCluster.ceph._toolsOwner = ('ocs-storagecluster', 'sc-uid-1')
 
     with pytest.raises(
         RuntimeError,
@@ -493,7 +498,12 @@ def test_DisableTools_RaisesWhenPatchFails(
             'Failed to disable Ceph toolbox on '
             '`StorageCluster/ocs-storagecluster`.'
         ),
-    ): cephCluster.ceph.DisableTools(('ocs-storagecluster', 'sc-uid-1'))
+    ): cephCluster.ceph.DisableTools()
+
+    # A failed disable keeps the enable recorded, so it can be retried.
+    assert (
+        cephCluster.ceph._toolsOwner == ('ocs-storagecluster', 'sc-uid-1')
+    )
 
 
 @pytest.mark.parametrize(('pods', 'nodes', 'expected'), [
@@ -541,7 +551,7 @@ def test__FindToolsPod_ReturnsFirstReadyPodOnAReadyNode(
     assert (cephCluster.oc.Run.call_args_list == [
         mock.call(
             'get',
-            'Pod',
+            'Pods',
             n='odf-ns',
             l='app=rook-ceph-tools',
             o='json',
@@ -549,7 +559,7 @@ def test__FindToolsPod_ReturnsFirstReadyPodOnAReadyNode(
         ),
         mock.call(
             'get',
-            'Node',
+            'Nodes',
             o='json',
             spPars={'timeout': expTO},
         ),
@@ -595,7 +605,7 @@ def test__FindToolsPod_SkipsNodeLookupWithoutReadyPod(
     assert (cephCluster.ceph._FindToolsPod() == '')
     cephCluster.oc.Run.assert_called_once_with(
         'get',
-        'Pod',
+        'Pods',
         n='odf-ns',
         l='app=rook-ceph-tools',
         o='json',
@@ -838,7 +848,7 @@ def test_GetODFfsName_ReturnsCephFilesystemOwnedByStorageCluster(
     )
     cephCluster.oc.Run.assert_called_once_with(
         'get',
-        'CephFilesystem',
+        'CephFilesystems',
         n='odf-ns',
         o='json',
     )
@@ -1368,7 +1378,7 @@ def test_FindPod_ReturnsFirstRunningPodOutsideExcludedNode(
     assert (result == expected)
     mdsDaemon.oc.Run.assert_called_once_with(
         'get',
-        'Pod',
+        'Pods',
         n='odf-ns',
         l='app=rook-ceph-mds,ceph_daemon_id=fs1-b',
         o='json',

@@ -37,8 +37,9 @@ class Node:
         The Node's kubelet must be running. The command runs exactly once,
         without an executor retry, so it may be non-idempotent. The
         `machine-config-daemon` Pod can be briefly replaced while the MCO
-        rolls out a new machine config. A command that stops the kubelet
-        must run via `oc debug` instead (see `TempStopKubelet()`).
+        rolls out a new machine config. Should NOT be used to execute a
+        command to stop `kubelet`, use `oc debug` instead (see
+        `TempStopKubelet()`).
 
         :param cmd:     Shell command to run on the host.
         :param cmdTO:   Timeout (in sec.) for the command (default: `60`).
@@ -56,7 +57,7 @@ class Node:
         nsMCO = 'openshift-machine-config-operator'
         found = self.oc.Run(
             'get',
-            'Pod',
+            'Pods',
             n=nsMCO,
             l='k8s-app=machine-config-daemon',
             field_selector=f'spec.nodeName={self.name}',
@@ -126,25 +127,30 @@ class Node:
         if not (ready.success and (readyState == 'True')):
             logs.warning('Node `%s` is not Ready before the stop.', self.name)
             return False
-        # The `oc debug` session completes before the kubelet stops: the
-        # transient unit performs the stop on the host, after `systemd-run`
-        # returns. `oc` prints `Starting pod/` once the debug Pod is created,
-        # and `systemd-run` prints `Running as unit:` once the unit starts
-        # (`Running timer as unit:` on systemd before v239), so both markers
-        # plus a successful exit prove the unit was created. The output of
-        # an abnormally terminated process (a subprocess exception, such as
-        # the 90 sec. timeout) is discarded by `CmdExec.Run`: without the
-        # markers the stop stays unconfirmed. The command is not idempotent:
-        # exactly one attempt is enforced with `tryMax=1`.
+        # `systemd-run` only starts the transient unit and returns
+        # immediately: the unit stops the kubelet on its own, concurrent
+        # with the debug session ending — the session completing first is
+        # neither guaranteed nor needed, and the debug Pod is removed only
+        # once the Node is `Ready` again. The stop is confirmed best-effort,
+        # from the command's own output: `oc` prints `Starting pod/` once
+        # the debug Pod is created, and `systemd-run` prints `Running as
+        # unit:` once the unit starts (`Running timer as unit:` on systemd
+        # before v239), so both markers plus a successful exit prove the
+        # unit was created. The output of an abnormally terminated process
+        # (a subprocess exception, such as the 90 sec. timeout) is
+        # discarded by `CmdExec.Run`: without the markers the stop stays
+        # unconfirmed. The command is not idempotent: exactly one attempt
+        # is enforced with `tryMax=1`.
         debug = self.oc.Run(
             'debug',
             f'Node/{self.name}',
             '--', 'chroot', '/host', 'sh', '-c',
             rf'''
 systemd-run sh -c '
-systemctl stop kubelet &&
-sleep {downMin}min &&
-systemctl start kubelet'
+    systemctl stop kubelet &&
+    sleep {downMin}m &&
+    systemctl start kubelet
+'
             '''.strip(),
             tryMax=1,
             spPars={'timeout': 90},

@@ -138,9 +138,8 @@ def FxtODF(
         **{**fxtCfg.cliCfg.ocCfg, 'kubeconfig': fxtCfg.kCfg},
     )
     ceph = Ceph(fxtCfg.ns, oc=oc)
-    toolsOwner = None
     try:
-        toolsOwner = ceph.EnableTools(timeout=cephCfg.timeout.toolsReady)
+        ceph.EnableTools(timeout=cephCfg.timeout.toolsReady)
         if cephCfg.chkHealth:
             (status, checks) = ceph.GetHealth()
             if (status != 'HEALTH_OK'):
@@ -156,7 +155,7 @@ def FxtODF(
         )
     finally:
         primExc = sys.exc_info()[1]
-        try: ceph.DisableTools(toolsOwner)
+        try: ceph.DisableTools()
         except Exception as error:
             logs.error('Could not disable Ceph toolbox: %s', error)
             if (primExc is None): raise
