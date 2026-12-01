@@ -205,7 +205,9 @@ def test_TempStopKubelet_FailsWhenStopCommandNeverRan(
 
     assert (workerNode.node.TempStopKubelet(40) is False)
     assert (len(workerNode.oc.Run.call_args_list) == 2)
-    assert ('Could not run the stop command on Node `worker-a`.' in caplog.text)
+    assert (
+        'Could not run the stop command on Node `worker-a`.' in caplog.text
+    )
     assert ('Stopped kubelet' not in caplog.text)
 
 

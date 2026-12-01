@@ -109,8 +109,8 @@ class Ceph:
         '''
         Patch `.spec.enableCephTools` of the named `StorageCluster`.
 
-        :param name:            The `StorageCluster` name.
-        :param enabled:         The new toolbox state.
+        :param name:        The `StorageCluster` name.
+        :param enabled:     The new toolbox state.
 
         :raises RuntimeError:   The patch failed.
         '''

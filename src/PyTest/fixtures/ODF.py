@@ -7,26 +7,18 @@ toolbox enabled, to a test.
 from collections.abc import Callable, Generator
 import dataclasses
 import logging
-import os
 import sys
 from typing import Any, Union
 
 import pytest
 
+from fixtures.libs.CommonModel import LPQE__DEF__FXT_CFG
 from libs.CustomTypes import NamedDict
 from libs.OpenShift.LP.ODF.Ceph import Ceph
 
 
 logs = logging.getLogger()
-_DEF__FXT_CFG = NamedDict(
-    kCfg=(
-        os.environ.get('KUBECONFIG') or
-        os.path.expanduser('~/.kube/config')
-    ),
-    # The `--kubeconfig` option will be overridden by the above `.kCfg`.
-    cliCfg=NamedDict(
-        ocCfg={},
-    ),
+_DEF__FXT_CFG = LPQE__DEF__FXT_CFG | NamedDict(
     ns='openshift-storage',
     fxtInf=NamedDict(
         cephCfg=NamedDict(
@@ -65,7 +57,7 @@ def FxtODF(
     Provide the ODF `Ceph` cluster wrapper and test parameters to a test.
 
     This is the complete Fixture Configuration reference (see
-    `docs/guide--odf.md` for concise usage).
+    `docs/guide--ODF.md` for concise usage).
     Configure via indirect parametrize with `dict` and nested `NamedDict`:
         @pytest.mark.parametrize(
             'fxtODF,',
@@ -124,10 +116,6 @@ def FxtODF(
             the Ceph health (`ceph.GetHealth()`), the CephFS MDS layer
             (`ceph.MDS`, e.g. `ceph.MDS.Discover()` and
             `ceph.MDS.MarkFail()`), and the other Ceph operations.
-
-    :raises RuntimeError:
-        The Ceph toolbox is not available, or Ceph is not `HEALTH_OK` while
-        `fxtInf.cephCfg.chkHealth` is set.
     '''
     fxtCfg = _DEF__FXT_CFG | NamedDict(**getattr(request, 'param', {}))
     cephCfg = fxtCfg.fxtInf.cephCfg
