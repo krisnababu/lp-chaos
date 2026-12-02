@@ -99,9 +99,8 @@ class Node:
             (default: `10m`).
 
         :return:
-            `True` if the stop and a subsequent loss of node readiness were
-            confirmed. `False` if the node wasn't initially `Ready` or the stop
-            couldn't be confirmed.
+            After the stop attempt, return `True` if a readiness change was
+            detected, `False` otherwise.
 
         :raises ValueError: The `downMin` is invalid.
         '''
