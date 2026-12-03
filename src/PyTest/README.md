@@ -216,7 +216,7 @@ Markers in the `ts--example/`:
   - `odf`: [ODF examples](test--suites/ts--example/test_ODF.py) check Ceph `HEALTH_OK` and the discovered MDS roles, Pods, and Nodes, with read-only queries.
 
 Markers in the `ts--ODF/`:
-  - `odf__mds`: [ODF MDS regression tests](test--suites/ts--ODF/test_Regression.py) stop the kubelet on the standby-replay MDS Node, check the replacement MDS
+  - `odf__mds`: [ODF MDS resiliency tests](test--suites/ts--ODF/test_MDSResiliency.py) stop the kubelet on the standby-replay MDS Node, check the replacement MDS
     for a File Descriptor leak and `EMFILE`, then check that a CephFS failover completes. A run takes about one hour.
 
 Inspect live-suite selection without executing fixture setup:
