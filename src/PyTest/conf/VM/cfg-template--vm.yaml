@@ -42,6 +42,12 @@
 {%- set vmMemory = vmMemory | default('8Gi') -%}
 {%- set vmEvictionStrategy = vmEvictionStrategy | default(None) -%}
 {%- set vmNodeSelector = vmNodeSelector | default({}) -%}
+{%- set vmReadinessProbe = (
+  dict({
+    'failureThreshold': 3, 'initialDelaySeconds': 20,
+    'periodSeconds': 5, 'tcpSocket': {'port': 5985},
+  }, **(vmReadinessProbe or {}))
+) if (vmReadinessProbe is defined) else none -%}
 {%- set vmTolerations = vmTolerations | default([]) -%}
 {%- set sshPublicKeyB64 = sshPublicKeyB64 -%}
 {#- ======================================================================== -#}
@@ -151,6 +157,9 @@ spec:
           pod: {}
       {%- if vmNodeSelector %}
       nodeSelector: {{ vmNodeSelector | tojson }}
+      {%- endif %}
+      {%- if vmReadinessProbe %}
+      readinessProbe: {{ vmReadinessProbe | tojson }}
       {%- endif %}
       {%- if vmTolerations %}
       tolerations: {{ vmTolerations | tojson }}

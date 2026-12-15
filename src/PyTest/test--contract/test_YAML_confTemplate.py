@@ -7,6 +7,7 @@ outside test--unit so its dependency-isolation boundary remains intact.
 import base64
 from itertools import product
 from pathlib import Path
+from typing import Optional
 from unittest import mock
 
 from jinja2 import Environment, nodes
@@ -69,7 +70,7 @@ def test_Render_VMtemplate_OrdersNativeDefaultsAndEmissionFilters() -> None:
         for expression in output.nodes
         if not isinstance(expression, nodes.TemplateData)
     ]
-    assert (len(emissions) == 21)
+    assert (len(emissions) == 22)
     for expression in emissions:
         assert (isinstance(expression, nodes.Filter))
         assert (expression.name == 'tojson')
@@ -80,8 +81,8 @@ def test_Render_VMtemplate_OrdersNativeDefaultsAndEmissionFilters() -> None:
 
 
 @pytest.mark.parametrize(
-    ('annotations', 'eviction', 'selector', 'tolerations', 'tlbflush'),
-    list(product((False, True), repeat=5)),
+    ('annotations', 'eviction', 'selector', 'tolerations', 'tlbflush', 'probe'),
+    list(product((False, True), repeat=6)),
 )
 def test_Render_VMtemplate_OrdersOptionalMappingsAndRetainsNativeTypes(
     annotations: bool,
@@ -89,6 +90,7 @@ def test_Render_VMtemplate_OrdersOptionalMappingsAndRetainsNativeTypes(
     selector: bool,
     tolerations: bool,
     tlbflush: bool,
+    probe: bool,
 ) -> None:
     context = REQUIRED_VM_CONTEXT | {
         'vmName': 'true', 'vmNS': 'false', 'vmCpuCores': 7,
@@ -104,6 +106,8 @@ def test_Render_VMtemplate_OrdersOptionalMappingsAndRetainsNativeTypes(
         'vmFeatures__Hyperv_Tlbflush__Ena': tlbflush,
         'sshPublicKeyB64': '1234',
     }
+    if probe:
+        context['vmReadinessProbe'] = {'tcpSocket': {'port': 2222}, 'periodSeconds': 1}
     vm = yaml.safe_load(Render(context))
 
     def CheckKeys(value: object) -> None:
@@ -125,16 +129,54 @@ def test_Render_VMtemplate_OrdersOptionalMappingsAndRetainsNativeTypes(
     assert (('annotations' in vm['metadata']) is annotations)
     for (field, enabled) in (
         ('evictionStrategy', eviction), ('nodeSelector', selector),
-        ('tolerations', tolerations),
+        ('tolerations', tolerations), ('readinessProbe', probe),
     ):
         assert ((field in spec) is enabled)
     if annotations:
         assert (vm['metadata']['annotations'] == context['vmAnnotations'])
     if selector: assert (spec['nodeSelector'] == context['vmNodeSelector'])
     if tolerations: assert (spec['tolerations'] == context['vmTolerations'])
+    if probe:
+        assert (spec['readinessProbe'] == {
+            'failureThreshold': 3, 'initialDelaySeconds': 20,
+            'periodSeconds': 1, 'tcpSocket': {'port': 2222},
+        })
     assert (('tlbflush' in spec['domain']['features']['hyperv']) is tlbflush)
     cloud = yaml.safe_load(spec['volumes'][1]['cloudInitNoCloud']['userData'])
     assert (cloud['write_files'][0]['content'] == '1234')
+
+
+_DEF_READINESS_PROBE = {
+    'failureThreshold': 3, 'initialDelaySeconds': 20,
+    'periodSeconds': 5, 'tcpSocket': {'port': 5985},
+}
+
+
+@pytest.mark.parametrize(('mentioned', 'vmReadinessProbe', 'expected'), [
+    pytest.param(False, None, None, id='not-mentioned'),
+    pytest.param(True, None, _DEF_READINESS_PROBE, id='mentioned-none'),
+    pytest.param(True, {}, _DEF_READINESS_PROBE, id='mentioned-empty'),
+    pytest.param(
+        True,
+        {'periodSeconds': 1, 'tcpSocket': {'port': 2222}},
+        {**_DEF_READINESS_PROBE, 'periodSeconds': 1, 'tcpSocket': {'port': 2222}},
+        id='mentioned-with-values',
+    ),
+])
+def test_Render_VMtemplate_ReadinessProbeDefaultsOnlyWhenMentioned(
+    mentioned: bool,
+    vmReadinessProbe: Optional[dict],
+    expected: Optional[dict],
+) -> None:
+    context = dict(REQUIRED_VM_CONTEXT)
+    if mentioned:
+        context['vmReadinessProbe'] = vmReadinessProbe
+    vm = yaml.safe_load(Render(context))
+    spec = vm['spec']['template']['spec']
+    if (expected is None):
+        assert ('readinessProbe' not in spec)
+    else:
+        assert (spec['readinessProbe'] == expected)
 
 
 @pytest.mark.parametrize('preset', [
