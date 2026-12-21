@@ -2,7 +2,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 
@@ -152,9 +152,10 @@ spec:
       name: {srcPVC}
   storage:
     accessModes: [ReadWriteOnce]
-    capacity:
-      storage: 1Gi
-{scLine}{volumeModeLine}'''
+{scLine}    resources:
+      requests:
+        storage: 1Gi
+{volumeModeLine}'''
 
 
 def _Apply(oc: OCcli, resYAML: str) -> None:
@@ -172,10 +173,12 @@ def _WaitPVCbound(oc: OCcli, pvcName: str, timeout: str) -> bool:
     return result.success
 
 
-def _GetDVphase(oc: OCcli, dvName: str) -> str:
-    '''Get the DataVolume phase, empty when unset.'''
+def _GetDVphase(oc: OCcli, dvName: str) -> Optional[str]:
+    '''Get the DataVolume phase: `None` when the query fails, else `''` unset.'''
     result = oc.Run('get', 'dv', dvName, o='jsonpath={.status.phase}')
-    return result.stdout.strip() if result.success else ''
+    if (not result.success):
+        return None
+    return result.stdout.strip()
 
 
 def _WaitDVphase(
@@ -190,33 +193,36 @@ def _WaitDVphase(
     the given set.
 
     :return:    (`reached`, `phase`) tuple: whether the condition was met,
-                and the last seen phase.
+                and the last seen phase (`None` when unreadable).
     '''
     deadline = time.monotonic() + timeoutSec
     phase = _GetDVphase(oc, dvName)
     while (
-        (phase not in phases) if inSet else (phase in phases)
+        (phase is None) or
+        ((phase not in phases) if inSet else (phase in phases))
     ):
         remTO = deadline - time.monotonic()
         if (remTO <= 0):
             break
         time.sleep(min(_PARS.pollInt, remTO))
         phase = _GetDVphase(oc, dvName)
-    return (
-        (phase in phases) if inSet else (phase not in phases), phase,
+    reached = (
+        (phase is not None) and
+        ((phase in phases) if inSet else (phase not in phases))
     )
+    return (reached, phase)
 
 
-def _GetSrcPodRestarts(oc: OCcli) -> int:
+def _GetSrcPodRestarts(oc: OCcli) -> Optional[int]:
     '''
     Get the highest restart count among the clone source Pods.
 
     The host-assisted clone names its source Pod `<PVC-UID>-source-pod`;
-    an absent Pod reads as `0`.
+    an absent Pod reads as `0`, a failed query as `None`.
     '''
     result = oc.Run('get', 'pods', o='jsonpath={.items[*].metadata.name}')
     if not result.success:
-        return 0
+        return None
     restarts = 0
     for pod in [
         name for name in result.stdout.split()
@@ -237,7 +243,7 @@ def _GetTargetVolumeMode(oc: OCcli, dvName: str) -> str:
     DataVolume's name.
     '''
     result = oc.Run('get', 'pvc', dvName, o='jsonpath={.spec.volumeMode}')
-    return result.stdout.strip() if result.success else ''
+    return result.stdout.strip() if result.success else None
 
 
 def _GetDVconditions(oc: OCcli, dvName: str) -> str:
@@ -246,14 +252,18 @@ def _GetDVconditions(oc: OCcli, dvName: str) -> str:
     state can be verified against its cause.
     '''
     parts = []
+    read = False
     for path in (
         'jsonpath={.status.conditions[*].reason}',
         'jsonpath={.status.conditions[*].message}',
     ):
         result = oc.Run('get', 'dv', dvName, o=path)
-        if (result.success and result.stdout.strip()):
+        if (not result.success):
+            continue
+        read = True
+        if (result.stdout.strip()):
             parts.append(result.stdout.strip())
-    return '; '.join(parts)
+    return '; '.join(parts) if read else None
 
 
 def _ObserveDV(oc: OCcli, dvName: str, winSec: int) -> NamedDict:
@@ -262,28 +272,48 @@ def _ObserveDV(oc: OCcli, dvName: str, winSec: int) -> NamedDict:
     closes, collecting the phase history, source Pod restarts, the target
     PVC `volumeMode`, and the conditions.
 
-    :return:    `NamedDict` result for `_RecordOutcome()`.
+    :return:    `NamedDict` result for `_RecordOutcome()`; its `inconclusive`
+                is set when the final phase query failed.
     '''
-    (history, restarts) = ([], 0)
+    (history, restarts, readFails) = ([], None, 0)
     phase = _GetDVphase(oc, dvName)
-    history.append(phase)
+    if (phase is not None):
+        history.append(phase)
+    else:
+        readFails += 1
     deadline = time.monotonic() + winSec
-    while (phase not in _DV__TERMINAL):
+    while ((phase is None) or (phase not in _DV__TERMINAL)):
         remTO = deadline - time.monotonic()
         if (remTO <= 0):
             break
         time.sleep(min(_PARS.pollInt, remTO))
-        restarts = max(restarts, _GetSrcPodRestarts(oc))
+        newRestarts = _GetSrcPodRestarts(oc)
+        if (newRestarts is not None):
+            restarts = (
+                newRestarts if (restarts is None)
+                else max(restarts, newRestarts)
+            )
         phase = _GetDVphase(oc, dvName)
-        if (phase != history[-1]):
+        if (phase is None):
+            readFails += 1
+        elif ((not history) or (phase != history[-1])):
             history.append(phase)
         logs.info(
-            'DataVolume `%s`: phase `%s`, source Pod restarts %d.',
-            dvName, phase, restarts,
+            'DataVolume `%s`: phase `%s`, source Pod restarts %s.',
+            dvName,
+            ('unreadable' if (phase is None) else (phase or '<unset>')),
+            ('unknown' if (restarts is None) else restarts),
         )
-    restarts = max(restarts, _GetSrcPodRestarts(oc))
+    newRestarts = _GetSrcPodRestarts(oc)
+    if (newRestarts is not None):
+        restarts = (
+            newRestarts if (restarts is None)
+            else max(restarts, newRestarts)
+        )
     return NamedDict(
-        phase=phase, history=history, restarts=restarts, winSec=winSec,
+        phase=('unreadable' if (phase is None) else phase),
+        history=history, restarts=restarts, winSec=winSec,
+        inconclusive=(phase is None), readFails=readFails,
         targetVolumeMode=_GetTargetVolumeMode(oc, dvName),
         conditions=_GetDVconditions(oc, dvName),
     )
@@ -300,20 +330,35 @@ def _RecordOutcome(
     test setup fails a test.
     '''
     volumeMode = observation.targetVolumeMode or 'unknown'
-    if (observation.phase in _DV__TERMINAL):
+    restarts = (
+        str(observation.restarts) if (observation.restarts is not None)
+        else 'unknown'
+    )
+    conditions = (
+        'unknown' if (observation.conditions is None)
+        else (observation.conditions or 'none')
+    )
+    history = ' -> '.join(observation.history) or 'none read'
+    if (observation.inconclusive):
+        outcome = (
+            f'observation inconclusive: DataVolume phase unreadable '
+            f'({observation.readFails} failed queries) — no clone outcome '
+            f'was measured (phase path: {history})'
+        )
+    elif (observation.phase in _DV__TERMINAL):
         outcome = (
             f'bug fixed: clone reached `{observation.phase}` within '
             f'{observation.winSec} sec. '
             f'(target volumeMode: {volumeMode}, '
-            f'conditions: {observation.conditions or "none"})'
+            f'conditions: {conditions})'
         )
     else:
         outcome = (
             f'bug present: clone stuck in `{observation.phase}` for '
             f'{observation.winSec} sec. with no error '
-            f'(phase path: {" -> ".join(observation.history)}, '
+            f'(phase path: {history}, '
             f'target volumeMode: {volumeMode}, '
-            f'source Pod restarts: {observation.restarts})'
+            f'source Pod restarts: {restarts})'
         )
     record_property('outcome', f'{bugID}: {outcome}')
     logs.info('Recorded outcome for %s: %s', bugID, outcome)
@@ -378,7 +423,8 @@ class TestCDI():
             )
             assert pickedUp, (
                 'Prerequisites not met: CDI did not pick up DataVolume '
-                f'`clone-target` (stuck in `{phase}` for '
+                f'`clone-target` (last phase '
+                f'`{"unreadable" if (phase is None) else phase}` for '
                 f'{_PARS.cdiGraceSec} sec.).'
             )
 
@@ -437,8 +483,11 @@ class TestCDI():
             )
             assert blocked, (
                 'Prerequisites not met: the clone never blocked on the '
-                f'busy source (last phase `{phase}` for '
-                f'{_PARS.busyWaitSec} sec.).'
+                f'busy source (last phase '
+                f'`{"unreadable" if (phase is None) else phase}` for '
+                f'{_PARS.busyWaitSec} sec.). A default storage class that '
+                'forces host-assisted cloning never enters the expected '
+                'phases.'
             )
             logs.info(
                 'Clone blocked in `%s` as expected; deleting the source '
