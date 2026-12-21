@@ -33,6 +33,7 @@ _PARS = NamedDict(
     cdiGraceSec=300,    # Max. wait for CDI to pick a new DataVolume up.
     busyWaitSec=600,    # Max. wait for the source-busy blocked state.
     pollInt=30,         # Poll interval (sec.).
+    queryTO=60,         # Per-query `oc` subprocess timeout (sec.).
     obsWinSec=900,      # Default clone end-state observation window (sec.).
     postDelWinSec=720,  # Post source-deletion observation window (sec.).
 )
@@ -65,11 +66,18 @@ def _ResolveSC(oc: OCcli) -> str:
     `WaitForFirstConsumer` classes and silently falls back to the slower
     host-assisted clone, so the name is always pinned explicitly.
     '''
-    result = oc.Run('get', 'sc', no_headers=True)
-    if result.success:
-        for line in result.stdout.splitlines():
-            if ('(default)' in line):
-                return line.split()[0]
+    result = oc.Run(
+        'get', 'sc',
+        o=(
+            'jsonpath={.items[?(@.metadata.annotations.'
+            'storageclass\\.kubernetes\\.io/is-default-class=="true")]'
+            '.metadata.name}'
+        ),
+        spPars={'timeout': _PARS.queryTO},
+    )
+    sc = result.stdout.strip() if result.success else ''
+    if (sc):
+        return sc
     raise RuntimeError('Could not resolve the cluster-default storage class.')
 
 
@@ -175,7 +183,10 @@ def _WaitPVCbound(oc: OCcli, pvcName: str, timeout: str) -> bool:
 
 def _GetDVphase(oc: OCcli, dvName: str) -> Optional[str]:
     '''Get the DataVolume phase: `None` when the query fails, else `''` unset.'''
-    result = oc.Run('get', 'dv', dvName, o='jsonpath={.status.phase}')
+    result = oc.Run(
+        'get', 'dv', dvName, o='jsonpath={.status.phase}',
+        spPars={'timeout': _PARS.queryTO},
+    )
     if (not result.success):
         return None
     return result.stdout.strip()
@@ -220,7 +231,10 @@ def _GetSrcPodRestarts(oc: OCcli) -> Optional[int]:
     The host-assisted clone names its source Pod `<PVC-UID>-source-pod`;
     an absent Pod reads as `0`, a failed query as `None`.
     '''
-    result = oc.Run('get', 'pods', o='jsonpath={.items[*].metadata.name}')
+    result = oc.Run(
+        'get', 'pods', o='jsonpath={.items[*].metadata.name}',
+        spPars={'timeout': _PARS.queryTO},
+    )
     if not result.success:
         return None
     restarts = 0
@@ -231,9 +245,11 @@ def _GetSrcPodRestarts(oc: OCcli) -> Optional[int]:
         result = oc.Run(
             'get', 'pod', pod,
             o='jsonpath={.status.containerStatuses[0].restartCount}',
+            spPars={'timeout': _PARS.queryTO},
         )
-        if result.success:
-            restarts = max(restarts, int(result.stdout.strip() or 0))
+        if (not result.success):
+            return None
+        restarts = max(restarts, int(result.stdout.strip() or 0))
     return restarts
 
 
@@ -242,7 +258,10 @@ def _GetTargetVolumeMode(oc: OCcli, dvName: str) -> str:
     Get the target PVC `volumeMode`; the target PVC carries the
     DataVolume's name.
     '''
-    result = oc.Run('get', 'pvc', dvName, o='jsonpath={.spec.volumeMode}')
+    result = oc.Run(
+        'get', 'pvc', dvName, o='jsonpath={.spec.volumeMode}',
+        spPars={'timeout': _PARS.queryTO},
+    )
     return result.stdout.strip() if result.success else None
 
 
@@ -251,26 +270,34 @@ def _GetDVconditions(oc: OCcli, dvName: str) -> str:
     Get the DataVolume condition reasons and messages, so a recorded end
     state can be verified against its cause.
     '''
-    parts = []
-    read = False
-    for path in (
-        'jsonpath={.status.conditions[*].reason}',
-        'jsonpath={.status.conditions[*].message}',
-    ):
-        result = oc.Run('get', 'dv', dvName, o=path)
-        if (not result.success):
-            continue
-        read = True
-        if (result.stdout.strip()):
-            parts.append(result.stdout.strip())
-    return '; '.join(parts) if read else None
+    result = oc.Run(
+        'get', 'dv', dvName,
+        o=(
+            'jsonpath={range .status.conditions[*]}{.reason}: {.message}'
+            '{"\\n"}{end}'
+        ),
+        spPars={'timeout': _PARS.queryTO},
+    )
+    if (not result.success):
+        return None
+    return '; '.join(result.stdout.splitlines()).strip()
 
 
-def _ObserveDV(oc: OCcli, dvName: str, winSec: int) -> NamedDict:
+def _ObserveDV(
+    oc: OCcli,
+    dvName: str,
+    winSec: int,
+    trackRestarts: bool = True,
+) -> NamedDict:
     '''
     Observe the DataVolume until it reaches a terminal phase or the window
     closes, collecting the phase history, source Pod restarts, the target
     PVC `volumeMode`, and the conditions.
+
+    In the cross-Namespace scenario the clone freezes before the
+    host-assisted stage, so no source Pod ever exists: pass
+    `trackRestarts=False` to keep the count `unknown` instead of a
+    misleading measured zero.
 
     :return:    `NamedDict` result for `_RecordOutcome()`; its `inconclusive`
                 is set when the final phase query failed.
@@ -287,12 +314,13 @@ def _ObserveDV(oc: OCcli, dvName: str, winSec: int) -> NamedDict:
         if (remTO <= 0):
             break
         time.sleep(min(_PARS.pollInt, remTO))
-        newRestarts = _GetSrcPodRestarts(oc)
-        if (newRestarts is not None):
-            restarts = (
-                newRestarts if (restarts is None)
-                else max(restarts, newRestarts)
-            )
+        if (trackRestarts):
+            newRestarts = _GetSrcPodRestarts(oc)
+            if (newRestarts is not None):
+                restarts = (
+                    newRestarts if (restarts is None)
+                    else max(restarts, newRestarts)
+                )
         phase = _GetDVphase(oc, dvName)
         if (phase is None):
             readFails += 1
@@ -304,12 +332,13 @@ def _ObserveDV(oc: OCcli, dvName: str, winSec: int) -> NamedDict:
             ('unreadable' if (phase is None) else (phase or '<unset>')),
             ('unknown' if (restarts is None) else restarts),
         )
-    newRestarts = _GetSrcPodRestarts(oc)
-    if (newRestarts is not None):
-        restarts = (
-            newRestarts if (restarts is None)
-            else max(restarts, newRestarts)
-        )
+    if (trackRestarts):
+        newRestarts = _GetSrcPodRestarts(oc)
+        if (newRestarts is not None):
+            restarts = (
+                newRestarts if (restarts is None)
+                else max(restarts, newRestarts)
+            )
     return NamedDict(
         phase=('unreadable' if (phase is None) else phase),
         history=history, restarts=restarts, winSec=winSec,
@@ -345,19 +374,31 @@ def _RecordOutcome(
             f'({observation.readFails} failed queries) — no clone outcome '
             f'was measured (phase path: {history})'
         )
+    elif (observation.phase == 'Succeeded'):
+        outcome = (
+            f'no silent hang: clone completed within '
+            f'{observation.winSec} sec. '
+            f'(target volumeMode: {volumeMode})'
+        )
+    elif ((observation.phase == 'Failed') and observation.conditions):
+        outcome = (
+            f'no silent hang: clone failed with a visible error within '
+            f'{observation.winSec} sec. '
+            f'(target volumeMode: {volumeMode}, conditions: {conditions})'
+        )
     elif (observation.phase in _DV__TERMINAL):
         outcome = (
-            f'bug fixed: clone reached `{observation.phase}` within '
-            f'{observation.winSec} sec. '
-            f'(target volumeMode: {volumeMode}, '
-            f'conditions: {conditions})'
+            f'observation inconclusive: clone failed but its error could '
+            f'not be read (target volumeMode: {volumeMode}, '
+            f'phase path: {history})'
         )
     else:
         outcome = (
             f'bug present: clone stuck in `{observation.phase}` for '
-            f'{observation.winSec} sec. with no error '
+            f'{observation.winSec} sec. without reaching an end state '
             f'(phase path: {history}, '
             f'target volumeMode: {volumeMode}, '
+            f'conditions: {conditions}, '
             f'source Pod restarts: {restarts})'
         )
     record_property('outcome', f'{bugID}: {outcome}')
@@ -505,6 +546,7 @@ class TestCDI():
 
             observation = _ObserveDV(
                 ocTgt, 'clone-target', _PARS.postDelWinSec,
+                trackRestarts=False,
             )
             _RecordOutcome(record_property, 'CNV-103133', observation)
         finally:
