@@ -223,6 +223,11 @@ Markers in `ts--bsod/`:
   - `bsod` / `diskstressbsod`: The [DiskSpd BSOD stress example](test--suites/ts--bsod/test_diskstressbsod.py) drives a Windows guest VM through DiskSpd I/O
     stress and a reboot cycle, alongside a concurrent Ceph `rbd bench` workload, to check for guest crashes (BSOD).
 
+Markers in the `ts--CNV/`:
+  - `cnv__cdi`: [CDI clone resiliency tests](test--suites/ts--CNV/test_CDIcloneResiliency.py) clone a PVC with all-default DataVolume settings, and across
+    Namespaces with a mid-clone source-project deletion. Both tests record the observed clone outcome into the JUnit report and pass either way: only a broken
+    setup fails. A run takes about 35 minutes.
+
 Inspect live-suite selection without executing fixture setup:
 ```bash
 python -m pytest -c pytest.ini test--suites/ --collect-only
@@ -232,6 +237,7 @@ python -m pytest -c pytest.ini test--suites/ -m krkn --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf__mds --collect-only
 python -m pytest -c pytest.ini test--suites/ -m bsod --collect-only
+python -m pytest -c pytest.ini test--suites/ -m cnv__cdi --collect-only
 ```
 
 Only remove `--collect-only` on an authorized, disposable CUT after reviewing the selected tests' creation, disruption, guest-access, and cleanup requirements.

@@ -1,0 +1,462 @@
+import logging
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from libs.CustomTypes import NamedDict
+from libs.OpenShift.OCP.CLI.OC import OCcli
+from libs.OpenShift.OCP.Resources import (
+    Namespace, OwnInf, ResCfg,
+)
+
+
+logs = logging.getLogger()
+
+# DataVolume phases that are an end state visible to the user.
+_DV__TERMINAL = {'Succeeded', 'Failed'}
+# Phases that mean the clone waits because the source is busy. The snapshot
+# smart-clone flavor (e.g. gp3-csi) uses `SnapshotForSmartCloneInProgress`,
+# the csi-clone flavor (e.g. ODF Ceph) uses `CSICloneInProgress`; both emit
+# `CloneSourceInUse` events while waiting.
+_DV__SRC__BUSY = {'CSICloneInProgress', 'SnapshotForSmartCloneInProgress'}
+# Phases that mean CDI has not picked the DataVolume up yet.
+_DV__UNATTENDED = {'', 'PendingPopulation'}
+
+# The observation windows are sized so that a hung clone is clearly a hang:
+# a healthy 1Gi clone finishes in well under a minute.
+_PARS = NamedDict(
+    pvcBoundTO='5m',    # Max. wait for the source PVC to bind.
+    podGoneTO='2m',     # Max. wait for the bind Pod deletion.
+    cdiGraceSec=300,    # Max. wait for CDI to pick a new DataVolume up.
+    busyWaitSec=600,    # Max. wait for the source-busy blocked state.
+    pollInt=30,         # Poll interval (sec.).
+    obsWinSec=900,      # Default clone end-state observation window (sec.).
+    postDelWinSec=720,  # Post source-deletion observation window (sec.).
+)
+
+
+def _MakeNS(
+    oc: OCcli,
+    owned: list[tuple[OCcli, str, str]],
+    namePfx: str,
+) -> str:
+    '''
+    Create a uniquely named Namespace, tracked for the teardown.
+
+    A unique name keeps reruns safe from leftovers; a Namespace the test
+    already deleted is skipped gracefully.
+    '''
+    ns = f'{namePfx}-{uuid.uuid4().hex[:8]}'
+    Namespace.Create(
+        oc, ResCfg(meta=NamedDict(name=ns)), OwnInf(owned=owned),
+    )
+    logs.info('Created Namespace `%s`.', ns)
+    return ns
+
+
+def _ResolveSC(oc: OCcli) -> str:
+    '''
+    Resolve the cluster-default storage class, pinned into the manifests.
+
+    CDI cannot resolve an unset DataVolume `storageClassName` on
+    `WaitForFirstConsumer` classes and silently falls back to the slower
+    host-assisted clone, so the name is always pinned explicitly.
+    '''
+    result = oc.Run('get', 'sc', no_headers=True)
+    if result.success:
+        for line in result.stdout.splitlines():
+            if ('(default)' in line):
+                return line.split()[0]
+    raise RuntimeError('Could not resolve the cluster-default storage class.')
+
+
+def _PVCManifest(ns: str, name: str, sc: str) -> str:
+    '''Build the source PVC manifest: bare `Filesystem`, nothing written.'''
+    scLine = f'  storageClassName: {sc}\n'
+    return f'''apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {name}
+  namespace: {ns}
+spec:
+  accessModes: [ReadWriteOnce]
+{scLine}  resources:
+    requests:
+      storage: 1Gi
+'''
+
+
+def _ConsumerPodManifest(ns: str, pvcName: str, podName: str) -> str:
+    '''
+    Build the Pod manifest that mounts the source PVC.
+
+    On `WaitForFirstConsumer` storage classes the mount makes the PVC
+    bind; in the cross-Namespace test the Pod also keeps the source busy.
+    CDI's in-use detection keys on the PVC reference, so the Pod need not
+    run.
+    '''
+    return f'''apiVersion: v1
+kind: Pod
+metadata:
+  name: {podName}
+  namespace: {ns}
+spec:
+  containers:
+  - name: use
+    image: registry.access.redhat.com/ubi9/ubi9-minimal:latest
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - mountPath: /data
+      name: src
+  volumes:
+  - name: src
+    persistentVolumeClaim:
+      claimName: {pvcName}
+'''
+
+
+def _DVManifest(
+    ns: str,
+    name: str,
+    srcNS: str,
+    srcPVC: str,
+    sc: str,
+    volumeMode: str = '',
+) -> str:
+    '''
+    Build a PVC-clone DataVolume manifest with default settings.
+
+    The bind-immediate annotation is mandatory on `WaitForFirstConsumer`
+    storage classes: without it the populator silently waits for a consumer
+    and the clone never starts. An empty `volumeMode` lets the storage
+    profile default apply — the CNV-103134 trigger.
+    '''
+    scLine = f'    storageClassName: {sc}\n'
+    volumeModeLine = (
+        f'    volumeMode: {volumeMode}\n' if volumeMode else ''
+    )
+    return f'''apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: {name}
+  namespace: {ns}
+  annotations:
+    cdi.kubevirt.io/storage.bind.immediate.requested: "true"
+spec:
+  source:
+    pvc:
+      namespace: {srcNS}
+      name: {srcPVC}
+  storage:
+    accessModes: [ReadWriteOnce]
+    capacity:
+      storage: 1Gi
+{scLine}{volumeModeLine}'''
+
+
+def _Apply(oc: OCcli, resYAML: str) -> None:
+    '''Apply a resource manifest, failing the test if creation fails.'''
+    (phase, result, _) = oc.NewRes(resYAML)
+    assert result.success, f'Resource creation failed at `{phase.name}`.'
+
+
+def _WaitPVCbound(oc: OCcli, pvcName: str, timeout: str) -> bool:
+    '''Wait for a PVC to bind, returning whether it is `Bound`.'''
+    result = oc.Run(
+        'wait', f'PersistentVolumeClaim/{pvcName}',
+        **{'for': 'jsonpath={.status.phase}=Bound'}, timeout=timeout,
+    )
+    return result.success
+
+
+def _GetDVphase(oc: OCcli, dvName: str) -> str:
+    '''Get the DataVolume phase, empty when unset.'''
+    result = oc.Run('get', 'dv', dvName, o='jsonpath={.status.phase}')
+    return result.stdout.strip() if result.success else ''
+
+
+def _WaitDVphase(
+    oc: OCcli,
+    dvName: str,
+    phases: set[str],
+    timeoutSec: int,
+    inSet: bool = True,
+) -> tuple[bool, str]:
+    '''
+    Wait until the DataVolume phase enters (or, with `inSet=False`, leaves)
+    the given set.
+
+    :return:    (`reached`, `phase`) tuple: whether the condition was met,
+                and the last seen phase.
+    '''
+    deadline = time.monotonic() + timeoutSec
+    phase = _GetDVphase(oc, dvName)
+    while (
+        (phase not in phases) if inSet else (phase in phases)
+    ):
+        remTO = deadline - time.monotonic()
+        if (remTO <= 0):
+            break
+        time.sleep(min(_PARS.pollInt, remTO))
+        phase = _GetDVphase(oc, dvName)
+    return (
+        (phase in phases) if inSet else (phase not in phases), phase,
+    )
+
+
+def _GetSrcPodRestarts(oc: OCcli) -> int:
+    '''
+    Get the highest restart count among the clone source Pods.
+
+    The host-assisted clone names its source Pod `<PVC-UID>-source-pod`;
+    an absent Pod reads as `0`.
+    '''
+    result = oc.Run('get', 'pods', o='jsonpath={.items[*].metadata.name}')
+    if not result.success:
+        return 0
+    restarts = 0
+    for pod in [
+        name for name in result.stdout.split()
+        if name.endswith('-source-pod')
+    ]:
+        result = oc.Run(
+            'get', 'pod', pod,
+            o='jsonpath={.status.containerStatuses[0].restartCount}',
+        )
+        if result.success:
+            restarts = max(restarts, int(result.stdout.strip() or 0))
+    return restarts
+
+
+def _GetTargetVolumeMode(oc: OCcli, dvName: str) -> str:
+    '''
+    Get the target PVC `volumeMode`; the target PVC carries the
+    DataVolume's name.
+    '''
+    result = oc.Run('get', 'pvc', dvName, o='jsonpath={.spec.volumeMode}')
+    return result.stdout.strip() if result.success else ''
+
+
+def _GetDVconditions(oc: OCcli, dvName: str) -> str:
+    '''
+    Get the DataVolume condition reasons and messages, so a recorded end
+    state can be verified against its cause.
+    '''
+    parts = []
+    for path in (
+        'jsonpath={.status.conditions[*].reason}',
+        'jsonpath={.status.conditions[*].message}',
+    ):
+        result = oc.Run('get', 'dv', dvName, o=path)
+        if (result.success and result.stdout.strip()):
+            parts.append(result.stdout.strip())
+    return '; '.join(parts)
+
+
+def _ObserveDV(oc: OCcli, dvName: str, winSec: int) -> NamedDict:
+    '''
+    Observe the DataVolume until it reaches a terminal phase or the window
+    closes, collecting the phase history, source Pod restarts, the target
+    PVC `volumeMode`, and the conditions.
+
+    :return:    `NamedDict` result for `_RecordOutcome()`.
+    '''
+    (history, restarts) = ([], 0)
+    phase = _GetDVphase(oc, dvName)
+    history.append(phase)
+    deadline = time.monotonic() + winSec
+    while (phase not in _DV__TERMINAL):
+        remTO = deadline - time.monotonic()
+        if (remTO <= 0):
+            break
+        time.sleep(min(_PARS.pollInt, remTO))
+        restarts = max(restarts, _GetSrcPodRestarts(oc))
+        phase = _GetDVphase(oc, dvName)
+        if (phase != history[-1]):
+            history.append(phase)
+        logs.info(
+            'DataVolume `%s`: phase `%s`, source Pod restarts %d.',
+            dvName, phase, restarts,
+        )
+    restarts = max(restarts, _GetSrcPodRestarts(oc))
+    return NamedDict(
+        phase=phase, history=history, restarts=restarts, winSec=winSec,
+        targetVolumeMode=_GetTargetVolumeMode(oc, dvName),
+        conditions=_GetDVconditions(oc, dvName),
+    )
+
+
+def _RecordOutcome(
+    record_property: Any,
+    bugID: str,
+    observation: NamedDict,
+) -> None:
+    '''
+    Record the observed outcome into the JUnit report; the test passes
+    either way, so the CI stays green while the bug is open. Only a broken
+    test setup fails a test.
+    '''
+    volumeMode = observation.targetVolumeMode or 'unknown'
+    if (observation.phase in _DV__TERMINAL):
+        outcome = (
+            f'bug fixed: clone reached `{observation.phase}` within '
+            f'{observation.winSec} sec. '
+            f'(target volumeMode: {volumeMode}, '
+            f'conditions: {observation.conditions or "none"})'
+        )
+    else:
+        outcome = (
+            f'bug present: clone stuck in `{observation.phase}` for '
+            f'{observation.winSec} sec. with no error '
+            f'(phase path: {" -> ".join(observation.history)}, '
+            f'target volumeMode: {volumeMode}, '
+            f'source Pod restarts: {observation.restarts})'
+        )
+    record_property('outcome', f'{bugID}: {outcome}')
+    logs.info('Recorded outcome for %s: %s', bugID, outcome)
+
+
+class TestCDI():
+    '''
+    CDI DataVolume clone resiliency scenarios.
+
+    The `oc` client uses the ambient `KUBECONFIG`. Every object is created
+    in uniquely named Namespaces that the teardown deletes in any case.
+    '''
+
+    @pytest.mark.cnv__cdi
+    def test_DefaultSettingsCloneReachesEndState(
+        self,
+        fxtOCcli: Callable[..., OCcli],
+        record_property: Any,
+    ) -> None:
+        '''
+        Clone a plain Filesystem PersistentVolumeClaim with all-default
+        DataVolume settings, and check that the clone reaches an end state:
+        it completes, or it fails with a clear error, within the observation
+        window. While CNV-103134 is open, the target volume mode silently
+        defaults to `Block` from the storage profile, the data copy keeps
+        failing, and the DataVolume hangs in `CloneInProgress` with no
+        error. The outcome is recorded, not asserted.
+        '''
+        oc = fxtOCcli()
+        owned: list[tuple[OCcli, str, str]] = []
+        try:
+            sc = _ResolveSC(oc)
+            ns = _MakeNS(oc, owned, 'cdi-clone-a')
+            ocNS = fxtOCcli(ns=ns)
+
+            # Source: a bare Filesystem PVC, bound via a temporary consumer
+            # Pod on `WaitForFirstConsumer` storage classes. The Pod is
+            # deleted before the clone so the source is free.
+            _Apply(ocNS, _PVCManifest(ns, 'clone-source', sc))
+            _Apply(ocNS, _ConsumerPodManifest(ns, 'clone-source', 'bind-pod'))
+            assert _WaitPVCbound(ocNS, 'clone-source', _PARS.pvcBoundTO), (
+                'Prerequisites not met: source PVC `clone-source` did not '
+                f'bind within {_PARS.pvcBoundTO}.'
+            )
+            delRes = ocNS.Run(
+                'delete', 'Pod', 'bind-pod',
+                ignore_not_found=True, timeout=_PARS.podGoneTO, wait='true',
+            )
+            assert delRes.success, 'Could not delete the bind Pod.'
+
+            # Trigger: the clone, all-default settings.
+            _Apply(
+                ocNS, _DVManifest(ns, 'clone-target', ns, 'clone-source', sc),
+            )
+
+            # CDI must pick the clone up: on `WaitForFirstConsumer` storage
+            # classes a DataVolume without the bind-immediate annotation
+            # would sit in `PendingPopulation` forever instead.
+            (pickedUp, phase) = _WaitDVphase(
+                ocNS, 'clone-target', _DV__UNATTENDED, _PARS.cdiGraceSec,
+                inSet=False,
+            )
+            assert pickedUp, (
+                'Prerequisites not met: CDI did not pick up DataVolume '
+                f'`clone-target` (stuck in `{phase}` for '
+                f'{_PARS.cdiGraceSec} sec.).'
+            )
+
+            observation = _ObserveDV(ocNS, 'clone-target', _PARS.obsWinSec)
+            _RecordOutcome(record_property, 'CNV-103134', observation)
+        finally:
+            OCcli.CleanUpRes(owned)
+
+    @pytest.mark.cnv__cdi
+    def test_CrossNamespaceCloneReachesEndStateAfterSourceDeletion(
+        self,
+        fxtOCcli: Callable[..., OCcli],
+        record_property: Any,
+    ) -> None:
+        '''
+        Start a cross-Namespace clone that correctly blocks because the
+        source is busy, delete the source Namespace mid-wait, and check that
+        the clone reaches an end state within the observation window. While
+        CNV-103133 is open, the DataVolume silently regresses and hangs with
+        no error, and the real error appears only in the CDI controller
+        log. The outcome is recorded, not asserted.
+        '''
+        oc = fxtOCcli()
+        owned: list[tuple[OCcli, str, str]] = []
+        try:
+            sc = _ResolveSC(oc)
+            srcNS = _MakeNS(oc, owned, 'cdi-clone-src')
+            tgtNS = _MakeNS(oc, owned, 'cdi-clone-tgt')
+            (ocSrc, ocTgt) = (fxtOCcli(ns=srcNS), fxtOCcli(ns=tgtNS))
+
+            # Source: a busy PVC. The holder Pod both satisfies
+            # `WaitForFirstConsumer` binding and keeps the source in use, so
+            # the clone blocks. CDI's in-use detection keys on the Pod's PVC
+            # reference, so the Pod does not have to be `Running`.
+            _Apply(ocSrc, _PVCManifest(srcNS, 'clone-source', sc))
+            _Apply(
+                ocSrc, _ConsumerPodManifest(srcNS, 'clone-source', 'holder'),
+            )
+            assert _WaitPVCbound(ocSrc, 'clone-source', _PARS.pvcBoundTO), (
+                'Prerequisites not met: source PVC `clone-source` did not '
+                f'bind within {_PARS.pvcBoundTO}.'
+            )
+
+            # Trigger 1: the cross-Namespace clone, its volume mode matching
+            # the source so this tests the deletion case, not the mode
+            # mismatch of the other test.
+            _Apply(
+                ocTgt,
+                _DVManifest(
+                    tgtNS, 'clone-target', srcNS, 'clone-source', sc,
+                    volumeMode='Filesystem',
+                ),
+            )
+            (blocked, phase) = _WaitDVphase(
+                ocTgt, 'clone-target', _DV__SRC__BUSY, _PARS.busyWaitSec,
+            )
+            assert blocked, (
+                'Prerequisites not met: the clone never blocked on the '
+                f'busy source (last phase `{phase}` for '
+                f'{_PARS.busyWaitSec} sec.).'
+            )
+            logs.info(
+                'Clone blocked in `%s` as expected; deleting the source '
+                'Namespace.', phase,
+            )
+
+            # Trigger 2: the source project is deleted mid-wait.
+            delRes = oc.Run(
+                'delete', 'namespace', srcNS,
+                ignore_not_found=True, timeout='5m', wait='true',
+            )
+            assert delRes.success, (
+                f'Could not delete the source Namespace `{srcNS}`.'
+            )
+
+            observation = _ObserveDV(
+                ocTgt, 'clone-target', _PARS.postDelWinSec,
+            )
+            _RecordOutcome(record_property, 'CNV-103133', observation)
+        finally:
+            OCcli.CleanUpRes(owned)
