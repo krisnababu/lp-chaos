@@ -280,7 +280,10 @@ def _GetDVconditions(oc: OCcli, dvName: str) -> str:
     )
     if (not result.success):
         return None
-    return '; '.join(result.stdout.splitlines()).strip()
+    return '; '.join(
+        line for line in result.stdout.splitlines()
+        if (line.strip(' :'))
+    ).strip()
 
 
 def _ObserveDV(
