@@ -64,23 +64,27 @@ def _ResolveSC(oc: OCcli) -> str:
 
     CDI cannot resolve an unset DataVolume `storageClassName` on
     `WaitForFirstConsumer` classes and silently falls back to the slower
-    host-assisted clone, so the name is always pinned explicitly.
+    host-assisted clone, so the name is always pinned explicitly. When
+    several classes carry the default annotation, the most recently
+    created one is used, like the platform's own PVC defaulting.
     '''
     result = oc.Run(
         'get', 'sc',
         o=(
-            'jsonpath={.items[?(@.metadata.annotations.'
+            'jsonpath={range .items[?(@.metadata.annotations.'
             'storageclass\\.kubernetes\\.io/is-default-class=="true")]'
-            '.metadata.name}'
+            '}{.metadata.creationTimestamp}{" "}{.metadata.name}{"\\n"}{end}'
         ),
         spPars={'timeout': _PARS.queryTO},
     )
     if (result.success):
-        # More than one storage class can carry the default annotation:
-        # pick the first, like the earlier one-name-per-row table scan did.
-        names = result.stdout.split()
-        if (names):
-            return names[0]
+        defaults = [
+            line.split() for line in result.stdout.splitlines()
+            if line.strip()
+        ]
+        if (defaults):
+            newest = max(stamp for (stamp, _) in defaults)
+            return min(name for (stamp, name) in defaults if (stamp == newest))
     raise RuntimeError('Could not resolve the cluster-default storage class.')
 
 
@@ -312,8 +316,9 @@ def _ObserveDV(
     startAt = time.monotonic()
     phase = _GetDVphase(oc, dvName)
     phaseAt = time.monotonic()
+    lastPhase = phase
     if (phase is not None):
-        history.append(phase)
+        history.append(f'{phase}@{round(phaseAt - startAt)}s')
     else:
         readFails += 1
     deadline = time.monotonic() + winSec
@@ -333,8 +338,9 @@ def _ObserveDV(
         phaseAt = time.monotonic()
         if (phase is None):
             readFails += 1
-        elif ((not history) or (phase != history[-1])):
-            history.append(phase)
+        elif (phase != lastPhase):
+            history.append(f'{phase}@{round(phaseAt - startAt)}s')
+            lastPhase = phase
         logs.info(
             'DataVolume `%s`: phase `%s`, source Pod restarts %s.',
             dvName,
@@ -411,8 +417,8 @@ def _RecordOutcome(
         )
     else:
         outcome = (
-            f'bug present: clone stuck in `{observation.phase}` for '
-            f'{obsSec} sec. of observation without reaching an end state '
+            f'bug present: no end state within the {obsSec} sec. '
+            f'observation window; last phase `{observation.phase}` '
             f'(phase path: {history}, '
             f'target volumeMode: {volumeMode}, '
             f'conditions: {conditions}, '
