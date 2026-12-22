@@ -573,6 +573,62 @@ class WindowsGuestOps:
             logs.error(f'Unexpected error getting boot time: {error}')
             return None
 
+
+    def HadBugcheck(self, sinceBootTime: str) -> bool | None:
+        '''
+        Check whether the guest recorded a bugcheck (BSOD) at or after a
+        given time.
+
+        A clean reboot/ready cycle (e.g. after `RebootAndVerify()`) does
+        not prove the guest avoided a crash — only that it eventually came
+        back up. This checks the System event log for the bugcheck summary
+        event (`Microsoft-Windows-WER-SystemErrorReporting`, ID 1001)
+        recorded by Windows Error Reporting after an unexpected restart.
+
+        `Get-WinEvent` raises when no events match, which would otherwise
+        be indistinguishable from a real lookup failure; this explicitly
+        treats only that specific "no events found" condition as a
+        confirmed-clean result, so a genuine error (e.g. the log itself
+        being inaccessible) is not misreported as "no bugcheck".
+
+        :param sinceBootTime:
+            ISO-8601 timestamp (e.g. from `GetBootTime()`) marking the
+            start of the window to check.
+        :return:
+            True if a bugcheck event was found; False if confirmed none
+            were found; None if the check itself failed.
+        '''
+        try:
+            result = self.vm.ssh.RunPowerShell(
+                f'try {{ '
+                f'  $since = [datetime]::Parse("{sinceBootTime}"); '
+                f'  Get-WinEvent -FilterHashtable @{{ '
+                f'    LogName="System"; '
+                f'    ProviderName="Microsoft-Windows-WER-SystemErrorReporting"; '
+                f'    Id=1001; StartTime=$since '
+                f'  }} -ErrorAction Stop | Out-Null; '
+                f'  Write-Output "True"; '
+                f'}} catch {{ '
+                f'  if ($_.Exception.Message -like "*No events were found*") {{ '
+                f'    Write-Output "False"; '
+                f'  }} else {{ '
+                f'    Write-Error "Bugcheck check failed: $_"; '
+                f'    exit 1; '
+                f'  }} '
+                f'}}'
+            )
+            if not result.success:
+                logs.error(f'Failed to check for bugcheck events: {result.stderr}')
+                return None
+            output = result.stdout.strip().lower()
+            if output not in ('true', 'false'):
+                logs.error(f'Unexpected bugcheck check output: {output!r}')
+                return None
+            return (output == 'true')
+        except Exception as error:
+            logs.error(f'Unexpected error checking for bugcheck: {error}')
+            return None
+
     def EnableVerifier(self) -> bool:
         '''
         Enable Windows Driver Verifier with standard checks on all drivers.
@@ -590,27 +646,41 @@ class WindowsGuestOps:
             if result.exitStat != 2:
                 return False
             logs.info('Driver verifier settings applied, reboot is required')
-            return self.IsVerifierEnabled()
+            return self.IsVerifierEnabled(settingsStaged=True)
         except Exception as error:
             logs.error(f'Unexpected error while enabling driver verifier in the guest: {error}')
             return False
 
-    def IsVerifierEnabled(self) -> bool:
+    def IsVerifierEnabled(self, settingsStaged: bool = False) -> bool:
         '''
         Check whether Windows Driver Verifier is configured with the
         expected Standard flags (as set by `EnableVerifier()`'s `/standard`
         option).
 
-        Runs `verifier /querysettings`, which reports Verifier's persisted
-        configuration — present once `EnableVerifier()` has been run, even
-        before the guest reboots to apply it.
+        By default, runs `verifier /query`, which reports Verifier's
+        currently *active* configuration — only reflects a change after the
+        guest has rebooted into it. Pass `settingsStaged=True` to instead
+        run `verifier /querysettings`, which reports the *persisted*
+        configuration that will take effect on the next boot; this is
+        present as soon as `EnableVerifier()` has been run, even before the
+        guest reboots to apply it.
+
+        :param settingsStaged:
+            Check the persisted (not-yet-applied) configuration via
+            `/querysettings` instead of the active one via `/query`
+            (default: `False`).
+
 
         :return:    True if the Standard flags are configured; False
                     otherwise, or if the check itself failed.
         '''
         try:
+            option = '/query'
+            if settingsStaged:
+                option = '/querysettings'
+
             result = self.vm.ssh.RunPowerShell(
-                r'verifier /querysettings | Select-String -Pattern "Flags:\s*0x001209bb" -Quiet'
+                rf'verifier {option} | Select-String -Pattern "Flags:\s*0x001209bb" -Quiet'
             )
             if not result.success:
                 return False

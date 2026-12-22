@@ -376,6 +376,9 @@ def FxtVMbyBR(
           - vmList:     A shared list of `VM` wrappers managed by this fixture.
                         Calling `fxtVMbyBR.vmCreate()` adds wrappers to this
                         list.
+          - fxtCfg:     The resolved fixture configuration (`_DEF__FXT_CFG`
+                        merged with `request.param`), as passed to
+                        `VMcreateByBR()`.
     '''
     fxtCfg = _DEF__FXT_CFG | NamedDict(**getattr(request, 'param', {}))
     vmList = []
@@ -394,7 +397,7 @@ def FxtVMbyBR(
             virtCtlCLI=fxtVirtCtlCLI,
         )
         vmCreate()
-        yield FxtObjVMbyBR(vmCreate=vmCreate, vmList=vmList)
+        yield FxtObjVMbyBR(vmCreate=vmCreate, vmList=vmList, fxtCfg=fxtCfg)
     finally:
         primExc = sys.exc_info()[1]
         try:

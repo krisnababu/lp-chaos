@@ -219,6 +219,10 @@ Markers in the `ts--ODF/`:
   - `odf__mds`: [ODF MDS resiliency tests](test--suites/ts--ODF/test_MDSResiliency.py) stop the kubelet on the standby-replay MDS Node, check the replacement MDS
     for a File Descriptor leak and `EMFILE`, then check that a CephFS failover completes. A run takes about one hour.
 
+Markers in `ts--bsod/`:
+  - `bsod` / `diskstressbsod`: The [DiskSpd BSOD stress example](test--suites/ts--bsod/test_diskstressbsod.py) drives a Windows guest VM through DiskSpd I/O
+    stress and a reboot cycle, alongside a concurrent Ceph `rbd bench` workload, to check for guest crashes (BSOD).
+
 Inspect live-suite selection without executing fixture setup:
 ```bash
 python -m pytest -c pytest.ini test--suites/ --collect-only
@@ -227,6 +231,7 @@ python -m pytest -c pytest.ini test--suites/ -m vm__br --collect-only
 python -m pytest -c pytest.ini test--suites/ -m krkn --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf__mds --collect-only
+python -m pytest -c pytest.ini test--suites/ -m bsod --collect-only
 ```
 
 Only remove `--collect-only` on an authorized, disposable CUT after reviewing the selected tests' creation, disruption, guest-access, and cleanup requirements.
