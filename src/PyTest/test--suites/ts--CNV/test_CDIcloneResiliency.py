@@ -311,6 +311,7 @@ def _ObserveDV(
     (history, restarts, readFails) = ([], None, 0)
     startAt = time.monotonic()
     phase = _GetDVphase(oc, dvName)
+    phaseAt = time.monotonic()
     if (phase is not None):
         history.append(phase)
     else:
@@ -329,6 +330,7 @@ def _ObserveDV(
                     else max(restarts, newRestarts)
                 )
         phase = _GetDVphase(oc, dvName)
+        phaseAt = time.monotonic()
         if (phase is None):
             readFails += 1
         elif ((not history) or (phase != history[-1])):
@@ -346,7 +348,7 @@ def _ObserveDV(
                 newRestarts if (restarts is None)
                 else max(restarts, newRestarts)
             )
-    obsSec = round(time.monotonic() - startAt)
+    obsSec = round(phaseAt - startAt)
     return NamedDict(
         phase=('unreadable' if (phase is None) else phase),
         history=history, restarts=restarts, obsSec=obsSec,
