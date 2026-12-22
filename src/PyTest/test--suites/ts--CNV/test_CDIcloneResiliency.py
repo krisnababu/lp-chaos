@@ -75,9 +75,12 @@ def _ResolveSC(oc: OCcli) -> str:
         ),
         spPars={'timeout': _PARS.queryTO},
     )
-    sc = result.stdout.strip() if result.success else ''
-    if (sc):
-        return sc
+    if (result.success):
+        # More than one storage class can carry the default annotation:
+        # pick the first, like the earlier one-name-per-row table scan did.
+        names = result.stdout.split()
+        if (names):
+            return names[0]
     raise RuntimeError('Could not resolve the cluster-default storage class.')
 
 
@@ -306,6 +309,7 @@ def _ObserveDV(
                 is set when the final phase query failed.
     '''
     (history, restarts, readFails) = ([], None, 0)
+    startAt = time.monotonic()
     phase = _GetDVphase(oc, dvName)
     if (phase is not None):
         history.append(phase)
@@ -342,9 +346,10 @@ def _ObserveDV(
                 newRestarts if (restarts is None)
                 else max(restarts, newRestarts)
             )
+    obsSec = round(time.monotonic() - startAt)
     return NamedDict(
         phase=('unreadable' if (phase is None) else phase),
-        history=history, restarts=restarts, winSec=winSec,
+        history=history, restarts=restarts, obsSec=obsSec,
         inconclusive=(phase is None), readFails=readFails,
         targetVolumeMode=_GetTargetVolumeMode(oc, dvName),
         conditions=_GetDVconditions(oc, dvName),
@@ -371,34 +376,41 @@ def _RecordOutcome(
         else (observation.conditions or 'none')
     )
     history = ' -> '.join(observation.history) or 'none read'
+    obsSec = observation.obsSec
     if (observation.inconclusive):
         outcome = (
             f'observation inconclusive: DataVolume phase unreadable '
             f'({observation.readFails} failed queries) — no clone outcome '
-            f'was measured (phase path: {history})'
+            f'was measured after {obsSec} sec. of observation '
+            f'(phase path: {history})'
         )
     elif (observation.phase == 'Succeeded'):
         outcome = (
-            f'no silent hang: clone completed within '
-            f'{observation.winSec} sec. '
-            f'(target volumeMode: {volumeMode})'
+            f'no silent hang: clone completed after {obsSec} sec. of '
+            f'observation (target volumeMode: {volumeMode})'
         )
     elif ((observation.phase == 'Failed') and observation.conditions):
         outcome = (
-            f'no silent hang: clone failed with a visible error within '
-            f'{observation.winSec} sec. '
+            f'no silent hang: clone failed with a visible error after '
+            f'{obsSec} sec. of observation '
             f'(target volumeMode: {volumeMode}, conditions: {conditions})'
         )
-    elif (observation.phase in _DV__TERMINAL):
+    elif ((observation.phase == 'Failed') and (observation.conditions is None)):
         outcome = (
             f'observation inconclusive: clone failed but its error could '
-            f'not be read (target volumeMode: {volumeMode}, '
-            f'phase path: {history})'
+            f'not be read (after {obsSec} sec. of observation, '
+            f'target volumeMode: {volumeMode}, phase path: {history})'
+        )
+    elif (observation.phase == 'Failed'):
+        outcome = (
+            f'observation inconclusive: clone failed but no error details '
+            f'were exposed (after {obsSec} sec. of observation, '
+            f'target volumeMode: {volumeMode}, phase path: {history})'
         )
     else:
         outcome = (
             f'bug present: clone stuck in `{observation.phase}` for '
-            f'{observation.winSec} sec. without reaching an end state '
+            f'{obsSec} sec. of observation without reaching an end state '
             f'(phase path: {history}, '
             f'target volumeMode: {volumeMode}, '
             f'conditions: {conditions}, '
