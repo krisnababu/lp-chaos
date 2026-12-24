@@ -2,7 +2,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 
@@ -34,6 +34,8 @@ _PARS = NamedDict(
     busyWaitSec=600,    # Max. wait for the source-busy blocked state.
     pollInt=30,         # Poll interval (sec.).
     queryTO=60,         # Per-query `oc` subprocess timeout (sec.).
+    setupTO=360,        # Setup-call `oc` subprocess timeout (sec.).
+    cleanupTO='5m',     # Teardown deletion wait, like the source-Namespace one.
     obsWinSec=900,      # Default clone end-state observation window (sec.).
     postDelWinSec=720,  # Post source-deletion observation window (sec.).
 )
@@ -82,7 +84,7 @@ def _ResolveSC(oc: OCcli) -> str:
             line.split() for line in result.stdout.splitlines()
             if line.strip()
         ]
-        if (defaults):
+        if (defaults and all(len(parts) == 2 for parts in defaults)):
             newest = max(stamp for (stamp, _) in defaults)
             return min(name for (stamp, name) in defaults if (stamp == newest))
     raise RuntimeError('Could not resolve the cluster-default storage class.')
@@ -184,11 +186,12 @@ def _WaitPVCbound(oc: OCcli, pvcName: str, timeout: str) -> bool:
     result = oc.Run(
         'wait', f'PersistentVolumeClaim/{pvcName}',
         **{'for': 'jsonpath={.status.phase}=Bound'}, timeout=timeout,
+        spPars={'timeout': _PARS.setupTO},
     )
     return result.success
 
 
-def _GetDVphase(oc: OCcli, dvName: str) -> Optional[str]:
+def _GetDVphase(oc: OCcli, dvName: str) -> str | None:
     '''Get the DataVolume phase: `None` when the query fails, else `''` unset.'''
     result = oc.Run(
         'get', 'dv', dvName, o='jsonpath={.status.phase}',
@@ -205,7 +208,7 @@ def _WaitDVphase(
     phases: set[str],
     timeoutSec: int,
     inSet: bool = True,
-) -> tuple[bool, str]:
+) -> tuple[bool, str | None]:
     '''
     Wait until the DataVolume phase enters (or, with `inSet=False`, leaves)
     the given set.
@@ -231,12 +234,12 @@ def _WaitDVphase(
     return (reached, phase)
 
 
-def _GetSrcPodRestarts(oc: OCcli) -> Optional[int]:
+def _GetSrcPodRestarts(oc: OCcli) -> int | None:
     '''
     Get the highest restart count among the clone source Pods.
 
     The host-assisted clone names its source Pod `<PVC-UID>-source-pod`;
-    an absent Pod reads as `0`, a failed query as `None`.
+    an absent Pod reads as `0`, a failed or unparseable query as `None`.
     '''
     result = oc.Run(
         'get', 'pods', o='jsonpath={.items[*].metadata.name}',
@@ -256,11 +259,14 @@ def _GetSrcPodRestarts(oc: OCcli) -> Optional[int]:
         )
         if (not result.success):
             return None
-        restarts = max(restarts, int(result.stdout.strip() or 0))
+        try:
+            restarts = max(restarts, int(result.stdout.strip() or 0))
+        except ValueError:
+            return None
     return restarts
 
 
-def _GetTargetVolumeMode(oc: OCcli, dvName: str) -> str:
+def _GetTargetVolumeMode(oc: OCcli, dvName: str) -> str | None:
     '''
     Get the target PVC `volumeMode`; the target PVC carries the
     DataVolume's name.
@@ -272,7 +278,7 @@ def _GetTargetVolumeMode(oc: OCcli, dvName: str) -> str:
     return result.stdout.strip() if result.success else None
 
 
-def _GetDVconditions(oc: OCcli, dvName: str) -> str:
+def _GetDVconditions(oc: OCcli, dvName: str) -> str | None:
     '''
     Get the DataVolume condition reasons and messages, so a recorded end
     state can be verified against its cause.
@@ -470,6 +476,7 @@ class TestCDI():
             delRes = ocNS.Run(
                 'delete', 'Pod', 'bind-pod',
                 ignore_not_found=True, timeout=_PARS.podGoneTO, wait='true',
+                spPars={'timeout': _PARS.setupTO},
             )
             assert delRes.success, 'Could not delete the bind Pod.'
 
@@ -495,7 +502,7 @@ class TestCDI():
             observation = _ObserveDV(ocNS, 'clone-target', _PARS.obsWinSec)
             _RecordOutcome(record_property, 'CNV-103134', observation)
         finally:
-            OCcli.CleanUpRes(owned)
+            OCcli.CleanUpRes(owned, optsDelRes={'waitTime': _PARS.cleanupTO})
 
     @pytest.mark.cnv__cdi
     def test_CrossNamespaceCloneReachesEndStateAfterSourceDeletion(
@@ -562,6 +569,7 @@ class TestCDI():
             delRes = oc.Run(
                 'delete', 'namespace', srcNS,
                 ignore_not_found=True, timeout='5m', wait='true',
+                spPars={'timeout': _PARS.setupTO},
             )
             assert delRes.success, (
                 f'Could not delete the source Namespace `{srcNS}`.'
@@ -573,4 +581,4 @@ class TestCDI():
             )
             _RecordOutcome(record_property, 'CNV-103133', observation)
         finally:
-            OCcli.CleanUpRes(owned)
+            OCcli.CleanUpRes(owned, optsDelRes={'waitTime': _PARS.cleanupTO})
